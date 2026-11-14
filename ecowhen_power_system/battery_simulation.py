@@ -113,6 +113,10 @@ class Battery_Simulation:
         if self.state_of_charge > 1.0:
             print('Warning, SOC exceed 100%, correcting down to 100%')
             self.set_state_of_charge(1.0)
+            
+        if self.state_of_charge < 0.0:
+            print("Warning, SOC below 0%, correcting to 0%")
+            self.set_state_of_charge(0.0)
 
     def estimate_initial_SOC(self, voltage):
         """Invert the OCV curve: the SOC whose OCV is closest to `voltage`.
