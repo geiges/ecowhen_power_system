@@ -281,6 +281,8 @@ def build_state(bus, psystem, system_config, config, simulator, soc_tracker,
 
 def save_state(path, state) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
+    print(state)
     with open(tmp, "w") as f:
+        
         json.dump(state, f)
     tmp.replace(path)      # atomic: the Logger and Control poll this file freely
