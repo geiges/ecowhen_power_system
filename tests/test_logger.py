@@ -153,8 +153,11 @@ def test_a_component_coming_online_grows_the_columns(csv_logger, tmp_path):
     csv_logger.log_step(at(0, 0, 1), {"a": 1})
     csv_logger.log_step(at(0, 0, 6), {"a": 2, "b": 9})
 
-    rows = read_csv(tmp_path / "log_26-07-07.csv")
-    assert set(rows[0]) == {"time", "a", "b"}
+    path = tmp_path / "log_26-07-07.csv"
+    with open(path, newline="") as f:
+        header = next(csv.reader(f))
+    assert header == ["time", "a", "b"]   # DictReader would hide a duplicate `time`
+    rows = read_csv(path)
     assert rows[0] == {"time": "00:00:01", "a": "1", "b": ""}   # old row kept, padded
     assert rows[1] == {"time": "00:00:06", "a": "2", "b": "9"}
 

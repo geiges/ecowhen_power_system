@@ -111,7 +111,7 @@ class CsvLogger:
             self.fieldnames = existing
             return
 
-        merged = ["time"] + sorted(set(wanted) | set(existing) - {"time"})
+        merged = ["time"] + sorted((set(wanted) | set(existing)) - {"time"})
         backup = path.with_name(path.name + "_previous_columns")
         shutil.move(path, backup)
         with open(backup, newline="") as src, open(path, "w", newline="") as dst:
