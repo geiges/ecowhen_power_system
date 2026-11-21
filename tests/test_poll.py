@@ -257,3 +257,10 @@ def test_state_is_written_atomically_and_reloads(tmp_path, polled):
     import json
     assert json.loads(path.read_text())["timestamp"] == polled["timestamp"]
     assert list(tmp_path.glob("*.tmp")) == []
+
+
+def test_remap_folds_a_wide_raw_value_into_one_digit():
+    """/State 245 (starting up) is 8, not the 9 that means unreadable."""
+    remaps = {"a": {245: 8}}
+    assert poll.encode_state_code({"a": 245, "b": 3}, ["a", "b"], remaps) == "83"
+    assert poll.encode_state_code({"a": 245}, ["a"]) == "9"   # without the remap

@@ -50,11 +50,16 @@ def retrieve_states(bus, states_to_log, debug=False) -> dict:
     return values
 
 
-def encode_state_code(state_values, ordered_names) -> str:
-    """Pack the discrete states into one digit-per-state string (9 = unknown)."""
+def encode_state_code(state_values, ordered_names, remaps=None) -> str:
+    """Pack the discrete states into one digit-per-state string (9 = unknown).
+
+    `remaps` is {name: {raw: digit}}, for states whose raw values do not fit a digit.
+    """
+    remaps = remaps or {}
     digits = []
     for name in ordered_names:
         raw = state_values.get(name)
+        raw = remaps.get(name, {}).get(raw, raw)
         if raw is None or not (0 <= raw <= 8):
             digits.append("9")
         else:
@@ -236,7 +241,9 @@ def build_state(bus, psystem, system_config, config, simulator, soc_tracker,
     try:
         data = retrieve_data(bus, variables_to_log, config, debug)
         state_values = retrieve_states(bus, states_to_log, debug)
-        data["state"] = encode_state_code(state_values, list(states_to_log))
+        data["state"] = encode_state_code(
+            state_values, list(states_to_log),
+            {name: conf["remap"] for name, conf in states_to_log.items() if "remap" in conf})
     except Exception as exc:
         print(f"[power_system] poll failed: {exc} — skipping this step")
         return None
@@ -265,7 +272,7 @@ def build_state(bus, psystem, system_config, config, simulator, soc_tracker,
         since = soc_tracker.update(sim_row.get("SOC_counted"), t_now)
         state["soc_above_threshold_since"] = since.isoformat() if since else None
         state["minutes_at_full_soc"] = soc_tracker.minutes_soc_above_treshold(t_now)
-        state['last_time_battery_full'] = soc_tracker.last_time_above_threshold()
+        state['last_time_battery_full'] = str(soc_tracker.last_time_above_threshold())
 
     for sum_var in STATE_VARIABLES_TO_SUM:
         vars_to_sum = [
@@ -281,7 +288,6 @@ def build_state(bus, psystem, system_config, config, simulator, soc_tracker,
 
 def save_state(path, state) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
-    print(state)
     with open(tmp, "w") as f:
         
         json.dump(state, f)

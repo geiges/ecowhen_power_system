@@ -72,7 +72,8 @@ class VariableType(NamedTuple):
 class StateType(NamedTuple):
     basename: str
     subaddress: str
-    mapping: dict
+    mapping: dict           # {digit: label} -- keyed by the digit in the packed code
+    remap: dict = {}        # {raw D-Bus value: digit} for raw values wider than one digit
 
 class VeDirectSetType(NamedTuple):
     basename: str
@@ -157,7 +158,8 @@ class DBusComponent(object):
                     f"{self.short_name}/{variable.basename}": {
                         "dbus_device" : interface_address,
                         "address" : variable.subaddress,
-                        'mapping' : variable.mapping},
+                        'mapping' : variable.mapping,
+                        **({'remap': variable.remap} if variable.remap else {})},
                     })
             return variables        
 
@@ -217,6 +219,13 @@ class VictronSystem(VictronBaseComponent):
         
         
     
+# /State is 0-252; 9 is the encoder's "unreadable", so 245 (starting up) lands on 8,
+# which Victron does not use.
+MPPT_TRACKING_STATE = StateType(
+    basename='tracking_state', subaddress='/State',
+    mapping={0: 'off', 2: 'fault', 3: 'bulk', 4: 'absorbtion', 5: 'float', 7: 'equalize', 8: 'starting'},
+    remap={245: 8})
+
 # Both charger models switch the same way, so the declaration is written once and
 # used twice: /Mode, where 1 is charging and 4 is off.
 #
@@ -244,7 +253,7 @@ class VictronSolarMPPT(VictronBaseComponent):
         VariableType(basename = "total_yield", subaddress = "/Yield/System", unit='kWh'),
         ]
     component_states = [
-        StateType(basename = 'tracking_state', subaddress='/State', mapping= {0 : 'off', 3: "bulk", 4: "absorbtion", 5: "float"}),
+        MPPT_TRACKING_STATE,
         StateType(basename = 'mppt_mode', subaddress='/Mode', mapping= {0: "ideal", 1: "working", 4: "off"}),
         ]
     component_actuators = [MPPT_MODE_ACTUATOR]
@@ -270,7 +279,7 @@ class VictronSolarMPPTWithDCLoad(VictronBaseComponent):
         VariableType(basename = "total_yield", subaddress = "/Yield/System", unit='kWh'),
         ]
     component_states = [
-        StateType(basename = 'tracking_state', subaddress='/State', mapping= {0 : 'off', 3: "bulk", 4: "absorbtion", 5: "float"}),
+        MPPT_TRACKING_STATE,
         StateType(basename = 'mppt_mode', subaddress='/Mode', mapping= {0: "ideal", 1: "working", 4: "off"}),
         # /Load/State is NOT the VE.Direct register read back. The register (0xEDAB)
         # takes 0/1/4/5; D-Bus only ever reports 0 or 1, and 1 is the load output
