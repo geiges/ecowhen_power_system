@@ -264,3 +264,10 @@ def test_remap_folds_a_wide_raw_value_into_one_digit():
     remaps = {"a": {245: 8}}
     assert poll.encode_state_code({"a": 245, "b": 3}, ["a", "b"], remaps) == "83"
     assert poll.encode_state_code({"a": 245}, ["a"]) == "9"   # without the remap
+
+
+def test_multiplus_inverting_is_not_the_unreadable_nine():
+    from ecowhen_power_system.manufacturer.victron import VictronMultiplusII
+    st = next(s for s in VictronMultiplusII.component_states if s.basename == "device_state")
+    code = poll.encode_state_code({"m": 9}, ["m"], {"m": st.remap})
+    assert st.mapping[int(code)] == "inverting"

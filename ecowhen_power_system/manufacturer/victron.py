@@ -336,6 +336,15 @@ class VictronMultiplusII(VictronBaseComponent):
     
     component_states = [
         StateType(basename = 'inverter_mode', subaddress='/Mode', mapping= {3: "on", 4: "off"}),
+        # /Mode is the switch; /State is what the device does. A low-battery
+        # shutdown leaves /Mode at "on" and only /State says "off" / "fault".
+        # VE.Bus /State has 14 values and 9 (inverting) is the encoder's
+        # "unreadable", so the five charge stages fold into one digit.
+        # 252 (external control) has no digit left and reads as unknown.
+        StateType(basename='device_state', subaddress='/State',
+                  mapping={0: 'off', 1: 'low power', 2: 'fault', 3: 'charging', 4: 'passthru',
+                           5: 'inverting', 6: 'assist', 7: 'power supply', 8: 'sustain'},
+                  remap={4: 3, 5: 3, 6: 3, 7: 3, 8: 4, 9: 5, 10: 6, 11: 7, 244: 8}),
         ]
     component_actuators = [
         # on/off are not restated here: the inverter_mode state above already declares
