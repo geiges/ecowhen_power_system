@@ -86,6 +86,15 @@ across firmware updates.
 `GET /health` is the first stop, then `GET /control/modes` and
 `data/control_log.jsonl` for what the brain thinks it is doing.
 
+Alerts are pushed to the masterbot, so the box must reach it (`http://192.168.1.93:5000`):
+
+```sh
+curl -s -X POST http://192.168.1.93:5000/message -H 'Content-Type: application/json' \
+  -d '{"message": "ecops reachability test", "to": "andreas", "id": "test-1"}'
+```
+
+A repeat of the same `id` answers `{"status": "duplicate"}` and sends nothing.
+
 ## Proving a write transport by hand
 
 Control drives every service back to target on each tick, so a hand-switched fan is

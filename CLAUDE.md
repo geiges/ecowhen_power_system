@@ -23,12 +23,16 @@ Start order **① → ② and ③ → ④**. ② and ③ are independent; ④ ne
 1. **Exactly one process writes hardware** — the Gateway. The one exception is bounded and
    deliberate: `discovery.startup_sequence()` writes `/Mode` to wake the Multiplus so its DC
    measurements exist, at startup only, restoring what it found. `--no-startup-sequence`
-   disables it. Nothing else in the Power System may write.
+   disables it. Nothing else in the Power System may write. Safe mode and the alert
+   engine hold this: safe mode acts through services and the Gateway, and the engine has
+   no gateway handle at all.
 2. **The brain holds no hardware I/O and no magic numbers.** Control says
    `command("multiplus_mode", on=True)`; the Gateway resolves that to `/Mode` = 3.
    `grep -rn "dbus-send\|pydbus" ecowhen_power_system/control/` must return no code.
+   Still true with alerts: Control's only new I/O is HTTP to the masterbot, and every
+   threshold (`max_deviation`, the hold times, the SOC hysteresis) is config.
 3. **The Logger is a pure sink.** If something needs to read a logged value, that value
-   belongs in `state.json` instead.
+   belongs in `state.json` instead. Alert snapshots copy `state.json`, never the CSVs.
 4. **Ordering is declarative.** A Mode declares required Services; Services are
    reference-counted and own their own actuation, verification and retry.
 5. **A component class carries everything needed to reach the hardware it describes** —
@@ -61,11 +65,17 @@ kalman.py               Harvested EKF. np.matrix on purpose — see below.
 logger.py               split_state, CsvLogger (rotation, dedup, growable columns), StateLogger.
 aggregation.py          daily.csv — time-weighted energies, per-day max/min, idempotent per date.
 gateway/                app (auth, mtime-reloading registry), transports, actuators, control, files.
+gateway/alerts.py       The four alert routes: list, detail + series, ack, delete.
 control/                config, state, forecast, projection, gateway_client, service/mode/coordinator
                         (Booking + Plan live in coordinator.py; it imports nothing from the
                         package, so the spike tests carry no hardware in their import graph),
                         actuation (this installation's services + modes), agents/, decision_log.
+control/alerts.py       AlertEngine: hold logic, tickets, outbox. `read_header`/`ticket_paths` are
+                        shared with the Gateway.
+control/alert_rules.py  One class per rule, and `RULES`.
+control/safe_mode.py    `read(path)` (fail closed) and the charger hysteresis `chargers_on`.
 tools/replay.py         Score estimator changes against recorded CSVs. Use this, not argument.
+tools/replay_alerts.py  Run the real AlertEngine over a recorded CSV at a given tick phase.
 deploy/                 push / install / start / doctor. README.md is the procedure
                         and the reasoning behind the deployment's shape.
 ```
@@ -104,7 +114,7 @@ said: `released by wallbox_optimal_charge (booking 10:00–12:00 …)`. Those re
 feed only this log; nothing decides on them. Unbounded, and it only grows on a write.
 
 Durable: `soc_state.json`, `mode_requests.json`, `control_config.yaml`, `control_log.jsonl`,
-the CSVs. Everything else is regenerated at startup. `control_log.jsonl` is the one durable
+`safe_mode.json`, `alert_acks.json`, `alerts/`, the CSVs. Everything else is regenerated at startup. `control_log.jsonl` is the one durable
 file that is *bounded* rather than kept — `log_max_entries` (200), trimmed amortised, so it
 holds between N and 2N lines. It is a scrollback, not an archive; the time series is in the
 CSVs.
@@ -147,7 +157,7 @@ now **simulated by the Gateway** — `mppt100_load` is in `gateway/actuators.py`
 so a POST records the target and a GET replays it without touching VE.Direct or the bus.
 Nothing above the Gateway changes: safety still commands it, `mppt100_dc_load` still
 converges instead of burning its retries. Empty `DISABLED` when the switch works.
-| `ac_on` | — | `multiplus_ac` — the user's "I want mains" |
+| `main_ac` | — | `multiplus_ac` — the user's "I want mains" |
 
 A mode's **primary** service is the one it holds only once its prerequisites are satisfied,
 and lets go of first on the way down. That is the two-level ordering, and it is why a plug is
@@ -235,9 +245,11 @@ Two sources block, both recomputed every tick like everything else here (silence
   way back to `inactive`, both edges, so the two never overlap across a tick boundary. It is an
   exclusion, not a hardware interlock — within a single tick both can move.
 
-There is deliberately **no way to forbid a service.** Services are reference-counted precisely
-because several modes may legitimately hold one; forcing one off would pull the inverter out
-from under a mode still using it. Block the mode, and the service falls away by its own count.
+There is deliberately **no way to forbid a service** — with one exception, safe mode (below),
+whose global `force()` is owned by the coordinator and applied to every service at once,
+never to one. Services are reference-counted precisely because several modes may legitimately
+hold one; forcing one off would pull the inverter out from under a mode still using it.
+Block the mode, and the service falls away by its own count.
 
 **Actuators are declared explicitly in `component_actuators`; never auto-derive them from
 `component_states`.** That list *is* the allowlist of what may be written. Deriving would also
@@ -349,6 +361,105 @@ each agent's last result by scanning that file, so anything under ~60 makes the 
 intermittently read as `last_result: null`. Shortening an agent's interval is free here;
 lengthening one past ~8 minutes means raising this too.
 
+## Alerts and tickets
+
+An alert is a rule noticing something wrong and a **ticket** recording it. The engine
+(`control/alerts.py`) lives in Control and is called once per cycle after `coordinator.tick`,
+in auto, manual and safe mode alike. It is not an agent: `AgentResult` has no alert channel,
+agents are skipped in manual, and agents are stateless where the hold logic is not. It gets no
+gateway handle and returns nothing, so it cannot actuate. It sits in Control rather than the
+5 s poll because it needs the modes and services, and the poll cannot see those without
+reading Control's output. An exception in a rule, in the engine call or in the flush is
+printed and the tick carries on.
+
+**Hold logic**, per rule, one episode at a time. A reading is *over* or not; `None` (inputs
+missing) moves nothing. The ticket opens once readings have been over, uninterrupted, for
+`raise_after_seconds` (5), and the buffered snapshots are written with it, so `started_at` is
+the first over reading. It clears once readings have been *not over* for
+`clear_after_seconds` (120), counted from the first one under; `ended_at` is `last_over_at`.
+The 120 s is deliberate: at 60 s a quiet gap of ~110 s split the 2026-11-28 event into two
+tickets at some tick phases; at 120 s it is two tickets at every phase (the short 09:45 one
+and the main one), which `tools/replay_alerts.py --sweep` shows. All times are the
+`state.json` timestamp, not the tick clock, and a state whose timestamp was already evaluated
+is skipped. A disabled rule closes its open ticket at once; at startup the newest active
+ticket per rule resumes and older or orphaned ones are closed.
+
+**Files**, in `data/alerts/`, **written only by Control** (header `<id>.json` rewritten
+atomically on every evaluation, `<id>.jsonl` one snapshot appended per evaluation, `seq.json`,
+`notified.json`). The Gateway reads them, writes `alert_acks.json`, and deletes a ticket only
+once it is `cleared` — Control never touches a cleared ticket again, so that is not a second
+writer. Ticket id `A<YYMMDD>-<n>`; `seq.json` plus a directory scan means deleting the last
+ticket never reuses a number Telegram has already shown. A snapshot is `state.json` verbatim
+plus a compact control block (control mode, safe mode, mode states, service targets/phases).
+~3 KB each, ~2.5 MB for a two-hour event, kept until deleted. `alerts/` is deliberately not
+in `files.py`'s allow-list: the 60 s file sync would re-download non-CSV files in full every
+time. The dashboard reads tickets over REST, as headers plus a decimated series. Alerts never
+write `control_log.jsonl`, which would push agent results out of the window `/control/agents`
+scans.
+
+**Visible** (computed by the Gateway) means `active`, or not yet acked: acking a cleared
+ticket hides it from the default list, acking an active one does not. Deleting counts as
+having seen it.
+
+**Notification** is a push from Control to the masterbot's `POST /message`
+(`alerts.notify`: `masterbot_url`, `to`, `timeout_seconds`, `retry_seconds`), body
+`{"message", "to", "id": "<ticket>:<raised|cleared>"}`. Delivery is at-least-once: an
+in-memory outbox rebuilt at startup from the headers minus `notified.json`, at most five sends
+per cycle, a failure backs off `retry_seconds` and stops the flush, and the masterbot drops a
+repeated `id`. The flush also runs on the stale-state path. The raised text is rendered at
+send time from the header, so a delayed send shows the *latest* values, not those at the raise.
+
+**A rule** is a class in `control/alert_rules.py` with `name` (== its `AlertsConfig` field ==
+`ticket["rule"]`), `title`, `fields` (the state keys the dashboard plots),
+`evaluate(ctx, cfg) -> Finding | None` and `message(event, ticket, cfg)`; add it to `RULES`
+and give it a config dataclass in `AlertsConfig`. `MpptVoltageDeviation` compares the two
+`mppt*/DC_0_voltage` readings (raw terminal values, which is what it wants): over when the
+spread **rounded to 1 mV** exceeds `max_deviation` (0.1 V). The rounding is load-bearing:
+`26.12 - 26.02` is slightly above 0.1 in floats, so without it a spread of exactly 0.10 V
+counts as over; a test pins it.
+
+## Safe mode
+
+`data/safe_mode.json` (`{"active", "since", "source", "reason"}`) is **written only by the
+Gateway** (`PUT /control/safe_mode`) and read by Control every tick and by the Gateway on
+every actuator write. It has its own file because Control writes `control_config.yaml` (a
+deep-merge PUT would carry the flag along) and `mode_requests.json` is rebuilt key by key.
+`control/safe_mode.py:read` **fails closed**: a file that exists but cannot be understood, or
+whose `active` is not a bool, means active.
+
+In Control it is a coordinator override (`set_safe_mode`), not the inhibit — the safety run
+clears the inhibit every cycle. While safe, the coordinator releases every requester and
+blocker, resets `failed` modes, **forces every service's target** (`SystemService.force`:
+off, except the two chargers while the hysteresis says on), zeroes the retry budget when a
+force changes, and **runs even in manual mode**. Safety's `cooling` request is ignored.
+Forced services are re-read within `required_max_age_seconds` like a required one, so a plug
+switched on by hand is noticed, and an actuator that cannot answer reads `converging`, never
+`idle`. The write's command-log source is `<service> ← safe_mode`, with the reason.
+
+**Chargers**: on below `safe_mode.charge_below_soc` (0.15), off again at
+`charge_until_soc` (0.25), in between whatever they were. **Unknown or stale SOC means on** —
+charging is the recoverable direction. The latch is in memory and starts off, so a Control
+restart between the thresholds leaves them off until SOC drops below 0.15.
+
+**The Gateway refuses `on: true` with a 409** to every actuator but `mppt150_mode` and
+`mppt100_mode` (`SAFE_MODE_EXEMPT`), logged in `commands_*.csv`; `on: false` always passes.
+That covers dashboard clicks and the time Control is down: entering safe mode with Control
+stopped refuses every `on` at once, and Control applies the rest on its first tick
+(`GET /control/safe_mode` shows `control: down`, `applied: null`). The PUT does not switch
+anything off itself — an unreachable Tasmota would block it for seconds. A direct command from
+safety bypasses the coordinator, but those are all `on=False` today.
+
+**Release** clears the *user's* standing modes and bookings (`resets` kept) and writes the
+inactive flag *after*, so Control never sees "released" beside the old intent. The planning
+agents are not cleared: in auto they resume and act again (the `ac_solar` scheduler switches
+the Deye back on inside its booking), and the chargers return to `default_on`. Re-entering or
+re-releasing is a no-op.
+
+`GET /control/safe_mode` adds `control` (health judgement), `applied` (Control's
+`modes_status.json["safe_mode"]` agrees with the flag), `chargers_on` and `converged` (every
+service idle or satisfied at its forced target; null without the status files). `safe_mode`
+is also in `GET /control/modes`.
+
 ## Things that will bite you
 
 - **`mppt100_load` is asymmetric, and the two sides are unrelated value spaces.** Write is
@@ -422,8 +533,14 @@ GET  /health                         every process's status — no key, always 2
 GET  /actuators/                     list
 GET  /actuators/<name>               {"value": .., "on": true|false|null}; from memory
                                      unless ?max_age=<s> — see "Things that will bite you"
-POST /actuators/<name>               {"on": bool}
+POST /actuators/<name>               {"on": bool}; 409 for on:true in safe mode (chargers exempt)
 GET  /control/modes | /services | /schedule | /modes/requests | /config | /log | /agents
+GET  /control/alerts?state=open|all  tickets + ack state + counts + safe_mode.active (no snapshots)
+GET  /control/alerts/<id>            ?fields=&max_points=200 — header + decimated series
+POST /control/alerts/<id>/ack        {"by"?} idempotent: the first ack wins
+DELETE /control/alerts/<id>          cleared tickets only; 409 while active
+GET  /control/safe_mode              the flag + control / applied / chargers_on / converged
+PUT  /control/safe_mode              {"active": bool, "reason"?, "source"?}
 GET  /control/control_mode           {"control_mode": "auto"|"manual"}
 PUT  /control/control_mode           the same, one key — the dashboard's switch
 POST /control/modes/<name>/activate  {} = standing want; {"from","until"} = a booking
@@ -492,7 +609,7 @@ would break the single-producer rule on that file.
 ## Working here
 
 ```bash
-uv run python -m pytest tests/     # 233 tests, green. Keep it that way.
+uv run python -m pytest tests/     # 285 tests, green. Keep it that way.
 uv run ecops-power-system --once   # single poll; --no-startup-sequence to never write the bus
 uv run ecops-control --dry-run     # run every agent, command nothing
 uv run ecops-logger --once
@@ -538,6 +655,14 @@ Revert = kill the `ecops` tmux session, restart the old `control_runner.py`.
   times, then sit in `failed` until someone calls `POST /control/modes/<name>/reset`.
 - **The startup sequence has only run against the fake bus.** The 5 s / 10 s waits are a guess;
   they are class attributes on `VictronMultiplusII`, tunable without touching logic.
+- **A Power System restart during safe mode wakes the Multiplus.** `discovery.startup_sequence()`
+  pulses `/Mode` (wake, then restore what it found) and bypasses the Gateway, so neither
+  Control's force nor the 409 can stop that brief wake. `--no-startup-sequence` avoids it.
+- **`ecops-control --dry-run` crashes.** `_dry_run` calls every agent as
+  `run(projection, config)` (`control_main.py`), but the planners take
+  `run(state, projection, config)`.
+- **`reload_config` does not refresh `mppt_charger_default_on`**: it updates the Multiplus and
+  fan services only, so that knob needs a Control restart.
 - **There is no process supervision.** `start.sh` opens four tmux windows and holds a crashed
   pane open so the traceback is readable — nothing restarts. Start ordering is a `sleep 3`,
   which is politeness rather than a dependency: the Gateway and Control both recover on their
