@@ -42,9 +42,17 @@ DECISION_LOG_PATH = DATA_DIR / "control_log.jsonl"
 # cannot re-derive at startup. Voltage alone pins SOC only very loosely on LFP,
 # whose OCV curve is famously flat across the mid-range.
 SOC_STATE_PATH = DATA_DIR / "soc_state.json"
+# Alert tickets: `<id>.json` header + `<id>.jsonl` snapshots, plus Control's own
+# `seq.json` and `notified.json`. Written by Control only; the Gateway reads them
+# and deletes cleared ones. Deliberately a subdirectory: `files.py` globs without
+# recursing, so the 60 s file sync never drags megabytes of snapshots along.
+ALERTS_DIR = DATA_DIR / "alerts"
+# Who acknowledged which ticket. Written by the Gateway only.
+ALERT_ACKS_PATH = DATA_DIR / "alert_acks.json"
 
 
 def ensure_dirs() -> None:
     """Create both roots. Safe to call from any process; the first one wins."""
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     DATA_DIR.mkdir(parents=True, exist_ok=True)
+    ALERTS_DIR.mkdir(parents=True, exist_ok=True)

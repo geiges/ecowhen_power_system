@@ -29,11 +29,12 @@ import time
 from dotenv import load_dotenv
 
 from . import health, paths
-from .control import actuation
+from .control import actuation, alert_rules
 from .control.agents.forecast_ac_solar import AC_SolarScheduler
 from .control.agents.soc_wallbox_charge import SocWallboxChargeAgent
 from .control.agents.system_safety import SystemSafetyAgent
 from .control.agents.wallbox_optimal_charge import WallboxOptimalChargeAgent
+from .control.alerts import AlertEngine
 from .control.config import ControlConfig, now
 from .control.coordinator import Coordinator
 from .control.decision_log import DecisionLog, build_cycle_entry
@@ -69,6 +70,8 @@ class ControlUnit:
         ]
         self.forecast_provider = SolarForecastProvider(config.forecast)
         self.log = DecisionLog(paths.DECISION_LOG_PATH, config.log_max_entries)
+        # Watches, never actuates: it gets no gateway handle.
+        self.alerts = AlertEngine(alert_rules.RULES, paths.ALERTS_DIR)
 
         self._last_planning = None
         self._last_run = {}          # agent name -> when it last ran
@@ -108,7 +111,10 @@ class ControlUnit:
             # have no measurements, so nothing may keep running on the last opinion.
             print(f"[control] {exc}")
             self.coordinator.inhibit(f"state unavailable: {exc}")
-            return self.coordinator.tick(cfg, t_now)
+            status = self.coordinator.tick(cfg, t_now)
+            # Nothing to evaluate without a state, but a pending message still goes.
+            self._flush_alerts(t_now)
+            return status
 
         projection = self._project(state)
 
@@ -133,7 +139,29 @@ class ControlUnit:
         status = self.coordinator.tick(cfg, t_now)
 
         self.log.append(build_cycle_entry(state, projection, status))
+        self._evaluate_alerts(state, status)
+        self._flush_alerts(t_now)
         return status
+
+    def _evaluate_alerts(self, state, status) -> None:
+        """After the tick, in every control mode. An alert bug never stops a cycle."""
+        try:
+            control = {
+                "control_mode": status["control_mode"],
+                "safe_mode": bool((status.get("safe_mode") or {}).get("active", False)),
+                "modes": {n: m["state"] for n, m in status["modes"].items()},
+                "services": {n: {"target_on": s["target_on"], "phase": s["phase"]}
+                             for n, s in status["services"].items()},
+            }
+            self.alerts.evaluate(state.timestamp, state.raw, control, self.config.alerts)
+        except Exception as exc:
+            print(f"[control] alert evaluation failed: {exc}")
+
+    def _flush_alerts(self, t_now) -> None:
+        try:
+            self.alerts.flush(t_now, self.config.alerts.notify)
+        except Exception as exc:
+            print(f"[control] alert notification failed: {exc}")
 
     def _project(self, state) -> SystemProjection:
         """The forward view. Never fatal: safety must run without one."""

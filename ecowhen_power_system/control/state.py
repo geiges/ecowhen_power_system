@@ -46,7 +46,10 @@ class CurrentState:
     # second edit. A probe that stops reporting drops out of the dict and out of
     # the safety metrics with it: absent is not 0 °C.
     sensor_temps: dict = field(default_factory=dict)
-    
+    # `state.json` verbatim — what an alert rule reads and a ticket snapshot keeps,
+    # so a rule needs no field added here to look at a key.
+    raw: dict = field(default_factory=dict)
+
 
 def _float(state: dict, key: str, default=None):
     try:
@@ -126,5 +129,5 @@ def read_current_state(path=None, max_age_seconds: float = 120.0,
         minutes_at_full_soc=_float(state, "minutes_at_full_soc", 0.0),
         averages=_dict(state, "averages"),
         sensor_temps=sensor_temps,
-        
+        raw=state,
     )

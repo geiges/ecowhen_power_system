@@ -270,6 +270,55 @@ class AgentsConfig:
 
 
 @dataclass
+class NotifyConfig(_FromDict):
+    """Where a raised or cleared ticket is pushed: the masterbot's `POST /message`."""
+    enabled: bool = True
+    masterbot_url: str = "http://192.168.1.93:5000"
+    to: str = "andreas"              # a key of the masterbot's config.admins
+    timeout_seconds: float = 3.0
+    # Back-off after a failed send, so an unreachable masterbot costs at most one
+    # timeout per this many seconds rather than one per tick.
+    retry_seconds: float = 60.0
+
+
+@dataclass
+class _AlertRuleConfig(_FromDict):
+    """What every alert rule has: whether it runs, and its two hold times."""
+    enabled: bool = True
+    raise_after_seconds: float = knob(
+        5, "s", "How long the condition must hold, uninterrupted, before a ticket opens.")
+    clear_after_seconds: float = knob(
+        120, "s", "How long it must stay clear before the ticket closes.")
+
+    def __post_init__(self):
+        for name in ("raise_after_seconds", "clear_after_seconds"):
+            if getattr(self, name) < 0:
+                raise ValueError(f"{name} must be >= 0, not {getattr(self, name)!r}")
+
+
+@dataclass
+class MpptVoltageDeviationConfig(_AlertRuleConfig):
+    max_deviation: float = knob(
+        0.1, "V", "Largest spread between the two MPPTs' battery voltages that is normal.")
+
+
+@dataclass
+class AlertsConfig:
+    """`notify`, then one field per rule — the field name is the rule's `name`."""
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
+    mppt_voltage_deviation: MpptVoltageDeviationConfig = field(
+        default_factory=MpptVoltageDeviationConfig)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "AlertsConfig":
+        d = d or {}
+        return cls(**{
+            f.name: f.type.from_dict(d.get(f.name, {}))
+            for f in dataclasses.fields(cls)
+        })
+
+
+@dataclass
 class ControlConfig:
     # "auto"   — agents plan, modes converge, services drive hardware.
     # "manual" — only the safety agent runs; the mode graph is *paused* rather than
@@ -309,6 +358,7 @@ class ControlConfig:
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
     services: ServicesConfig = field(default_factory=ServicesConfig)
     agents: AgentsConfig = field(default_factory=AgentsConfig)
+    alerts: AlertsConfig = field(default_factory=AlertsConfig)
 
     def __post_init__(self):
         if self.control_mode not in ("auto", "manual"):
@@ -323,7 +373,7 @@ class ControlConfig:
     @classmethod
     def from_dict(cls, d: dict) -> "ControlConfig":
         d = d or {}
-        nested = {"battery", "forecast", "gateway", "services", "agents"}
+        nested = {"battery", "forecast", "gateway", "services", "agents", "alerts"}
         kwargs = {}
         for f in dataclasses.fields(cls):
             if f.name in nested:
