@@ -29,7 +29,7 @@ import time
 from dotenv import load_dotenv
 
 from . import health, paths
-from .control import actuation
+from .control import actuation, safe_mode
 from .control.agents.forecast_ac_solar import AC_SolarScheduler
 from .control.agents.soc_wallbox_charge import SocWallboxChargeAgent
 from .control.agents.system_safety import SystemSafetyAgent
@@ -75,6 +75,9 @@ class ControlUnit:
         self._last_output = {}       # agent name -> its latest (requests, blocks)
         self._safety_requests = []
         self._safety_blocks = []
+        # Safe mode's charger latch. In memory and starting off: a restart between
+        # the two thresholds leaves the chargers off until SOC drops below the lower.
+        self._charging = False
 
     # --- one cycle ----------------------------------------------------------
 
@@ -108,6 +111,7 @@ class ControlUnit:
             # have no measurements, so nothing may keep running on the last opinion.
             print(f"[control] {exc}")
             self.coordinator.inhibit(f"state unavailable: {exc}")
+            self._apply_safe_mode(None)
             return self.coordinator.tick(cfg, t_now)
 
         projection = self._project(state)
@@ -130,10 +134,23 @@ class ControlUnit:
 
         self.coordinator.set_agent_requests(requests)
         self.coordinator.set_agent_blocks(blocks)
+        self._apply_safe_mode(state.soc)
         status = self.coordinator.tick(cfg, t_now)
 
         self.log.append(build_cycle_entry(state, projection, status))
         return status
+
+    def _apply_safe_mode(self, soc) -> None:
+        """Read the flag the Gateway owns and hand the coordinator its override.
+
+        Every tick, right before it: the file is the truth, so a restart applies it
+        on the first tick. `soc` None (no usable state) keeps the chargers on.
+        """
+        reason = safe_mode.read(paths.SAFE_MODE_PATH)
+        self._charging = (safe_mode.chargers_on(self._charging, soc, self.config.safe_mode)
+                          if reason else False)
+        self.coordinator.set_safe_mode(
+            reason, actuation.SAFE_MODE_CHARGERS if (reason and self._charging) else ())
 
     def _project(self, state) -> SystemProjection:
         """The forward view. Never fatal: safety must run without one."""

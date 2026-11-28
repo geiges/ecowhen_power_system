@@ -165,6 +165,22 @@ class ServicesConfig(_FromDict):
 
 
 @dataclass
+class SafeModeConfig(_FromDict):
+    """The chargers' hysteresis while safe mode is active. Knobs only: the on/off
+    flag is `safe_mode.json`, which the Gateway writes and Control never does."""
+    charge_below_soc: float = knob(
+        0.15, "0–1", "In safe mode the chargers are forced on below this SOC.")
+    charge_until_soc: float = knob(
+        0.25, "0–1", "...and forced off again once SOC reaches this.")
+
+    def __post_init__(self):
+        if not 0 <= self.charge_below_soc < self.charge_until_soc <= 1:
+            raise ValueError(
+                "safe_mode needs 0 <= charge_below_soc < charge_until_soc <= 1, not "
+                f"{self.charge_below_soc!r} / {self.charge_until_soc!r}")
+
+
+@dataclass
 class _AgentConfig(_FromDict):
     """What every agent has: whether it runs, and how often.
 
@@ -309,6 +325,7 @@ class ControlConfig:
     gateway: GatewayConfig = field(default_factory=GatewayConfig)
     services: ServicesConfig = field(default_factory=ServicesConfig)
     agents: AgentsConfig = field(default_factory=AgentsConfig)
+    safe_mode: SafeModeConfig = field(default_factory=SafeModeConfig)
 
     def __post_init__(self):
         if self.control_mode not in ("auto", "manual"):
@@ -323,7 +340,8 @@ class ControlConfig:
     @classmethod
     def from_dict(cls, d: dict) -> "ControlConfig":
         d = d or {}
-        nested = {"battery", "forecast", "gateway", "services", "agents"}
+        nested = {"battery", "forecast", "gateway", "services", "agents",
+                  "safe_mode"}
         kwargs = {}
         for f in dataclasses.fields(cls):
             if f.name in nested:

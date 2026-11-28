@@ -123,6 +123,8 @@ class Coordinator:
         self._seen_resets = {}          # mode name -> the reset token acted on
         self._inhibit_reason = None
         self._manual = False
+        self._safe_reason = None
+        self._safe_keep_on = frozenset()
 
     # --- intake -------------------------------------------------------------
 
@@ -265,6 +267,26 @@ class Coordinator:
     def inhibited(self) -> bool:
         return self._inhibit_reason is not None
 
+    # --- safe mode ----------------------------------------------------------
+
+    def set_safe_mode(self, reason, keep_on=()) -> None:
+        """Safe mode: every service forced off except the names in `keep_on`.
+
+        `reason` None lifts it. Deliberately not the inhibit: Control clears that
+        every cycle, and it leaves failed modes holding their services and every
+        service at its own `default_on` (the chargers' is *on*). Safe mode instead
+        outranks everything this class decides — manual mode, the requesters, the
+        blocks, `failed`, burnt budgets — and still drives through the services, so
+        the Gateway stays the one writer. Set every cycle, level-triggered like the
+        rest; the caller owns the flag file and the charger hysteresis.
+        """
+        self._safe_reason = reason
+        self._safe_keep_on = frozenset(keep_on) if reason is not None else frozenset()
+
+    @property
+    def safe(self) -> bool:
+        return self._safe_reason is not None
+
     # --- the tick -----------------------------------------------------------
 
     def tick(self, config, t_now=None) -> dict:
@@ -277,7 +299,9 @@ class Coordinator:
         # their states so auto resumes where it left off rather than from scratch.
         # `getattr` because this module duck-types config — see the file docstring.
         self._manual = bool(getattr(config, "manual", False))
-        if self._manual:
+        # Safe mode outranks manual: "switch it all off" must happen even while
+        # control is otherwise keeping its hands off.
+        if self._manual and not self.safe:
             status = self.status()
             self._persist(status)
             self._persist_schedule(t_now)
@@ -286,11 +310,23 @@ class Coordinator:
         # Before the requests, and unconditionally: a failed mode does not leave
         # `failed` through any other path, inhibited or not.
         self._apply_resets()
+        if self.safe:
+            # `failed` holds its prerequisites on purpose; safe mode lets them go.
+            # A no-op on every mode that has not failed.
+            for mode in self.modes.values():
+                mode.reset(self.services)
         self._apply_requests(t_now)
         # After resolution, not before: `covers` already ignores an ended booking, so
         # pruning is housekeeping for the published calendar — and it has to run
         # after the user's plan is read in, or the file would show the past.
         self._prune(t_now)
+
+        # Before anything reconciles, so this tick's targets are already the forced
+        # ones. `force` zeroes a budget only when the value changes.
+        for name, service in self.services.items():
+            service.force((name in self._safe_keep_on) if self.safe else None)
+            service.force_reason = (f"safe mode: {self._safe_reason}"
+                                    if self.safe else None)
 
         # Must precede the service reconcile: a service converges toward whoever
         # requires it, so it has to learn that this tick, not next.
@@ -341,7 +377,7 @@ class Coordinator:
         self._plans[USER] = Plan(bookings=self.read_user_bookings(),
                                  generated_at=self._user_updated_at() or t_now)
 
-        if self.inhibited:
+        if self.inhibited or self.safe:
             # Drop every requester. Modes deactivate, and services with nothing left
             # requiring them revert to their default on their own.
             #
@@ -356,7 +392,8 @@ class Coordinator:
                 for source in list(mode.blockers):
                     mode.unblock(source)      # nothing is running; nothing to forbid
                 if held:
-                    mode.last_change = f"inhibit: {self._inhibit_reason}"
+                    mode.last_change = (f"safe mode: {self._safe_reason}" if self.safe
+                                        else f"inhibit: {self._inhibit_reason}")
             return
 
         user_wants = self.read_user_requests()
@@ -433,6 +470,8 @@ class Coordinator:
             "control_mode": "manual" if self._manual else "auto",
             "inhibited": self.inhibited,
             "inhibit_reason": self._inhibit_reason,
+            "safe_mode": {"active": self.safe, "reason": self._safe_reason,
+                          "chargers_on": bool(self._safe_keep_on)},
             "modes": {n: m.status().to_dict() for n, m in self.modes.items()},
             "services": {n: s.status().to_dict() for n, s in self.services.items()},
         }
@@ -442,7 +481,8 @@ class Coordinator:
             (self.modes_status_path, {"modes": status["modes"],
                                       "control_mode": status["control_mode"],
                                       "inhibited": status["inhibited"],
-                                      "inhibit_reason": status["inhibit_reason"]}),
+                                      "inhibit_reason": status["inhibit_reason"],
+                                      "safe_mode": status["safe_mode"]}),
             (self.services_status_path, {"services": status["services"]}),
         ):
             if path is None:

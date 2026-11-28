@@ -42,6 +42,10 @@ DECISION_LOG_PATH = DATA_DIR / "control_log.jsonl"
 # cannot re-derive at startup. Voltage alone pins SOC only very loosely on LFP,
 # whose OCV curve is famously flat across the mid-range.
 SOC_STATE_PATH = DATA_DIR / "soc_state.json"
+# Safe mode's on/off flag. Written only by the Gateway, read by Control every tick
+# and by the Gateway on every actuator write. Durable: safe mode entered before a
+# reboot must still hold after it. See `control/safe_mode.py`.
+SAFE_MODE_PATH = DATA_DIR / "safe_mode.json"
 
 
 def ensure_dirs() -> None:

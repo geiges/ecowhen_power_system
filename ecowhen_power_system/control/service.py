@@ -31,6 +31,7 @@ class ServiceStatus:
     requirers: list = field(default_factory=list)
     attempts: int = 0
     detail: str = ""
+    forced: bool = None
 
     def to_dict(self) -> dict:
         return {
@@ -40,6 +41,7 @@ class ServiceStatus:
             "requirers": self.requirers,
             "attempts": self.attempts,
             "detail": self.detail,
+            "forced": self.forced,
         }
 
 
@@ -61,6 +63,8 @@ class SystemService(ABC):
         self._attempts = 0
         self._phase = ServicePhase.IDLE
         self._detail = ""
+        self._forced = None
+        self.force_reason = None      # set by the coordinator; only for the command log
 
     # --- reference counting -------------------------------------------------
 
@@ -80,8 +84,29 @@ class SystemService(ABC):
     def required_by(self) -> set:
         return set(self._requirers)
 
+    # --- safe mode ----------------------------------------------------------
+
+    def force(self, on) -> None:
+        """Override the target regardless of requirers; None lifts the override.
+
+        Safe mode's, and owned by the coordinator alone — the single exception to
+        "there is no way to forbid a service", applied to every service at once,
+        never to one. A change zeroes the budget: a service that burnt it driving
+        toward the old target must be free to drive toward the new one. This is
+        the only way out of a burnt budget other than `release`.
+        """
+        if on != self._forced:
+            self._forced = on
+            self._attempts = 0
+
+    @property
+    def forced(self):
+        return self._forced
+
     @property
     def target_on(self) -> bool:
+        if self._forced is not None:
+            return self._forced
         return True if self._requirers else self.default_on
 
     @property
@@ -118,7 +143,10 @@ class SystemService(ABC):
             # wants, at rest, that cannot be read is *idle* — calling it "converging"
             # showed the three unreachable plugs as permanently on their way
             # somewhere on /control/services.
-            self._phase = (ServicePhase.CONVERGING if self._requirers
+            # A forced service has somewhere to be too: an unreadable plug in safe
+            # mode is not known to be off, and must not read as settled.
+            self._phase = (ServicePhase.CONVERGING
+                           if self._requirers or self._forced is not None
                            else ServicePhase.IDLE)
             self._detail = "hardware state unknown — cannot verify"
             return self.status()
@@ -156,4 +184,5 @@ class SystemService(ABC):
             requirers=sorted(self._requirers),
             attempts=self._attempts,
             detail=self._detail,
+            forced=self._forced,
         )
