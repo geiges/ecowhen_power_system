@@ -1572,3 +1572,17 @@ def test_safe_mode_knobs_are_validated():
     with pytest.raises(ValueError, match="safe_mode"):
         ControlConfig.from_dict({"safe_mode": {"charge_below_soc": 0.3,
                                                "charge_until_soc": 0.2}})
+
+
+def test_the_alert_engine_still_evaluates_and_snapshots_in_safe_mode(unit, runtime_dirs):
+    """An alert is a record of what happened; safe mode must not blind it."""
+    set_safe_mode(runtime_dirs)
+    raw = {"mppt150/DC_0_voltage": 26.0, "mppt100/DC_0_voltage": 26.3}
+    for age in (20, 0):
+        write_state(runtime_dirs, timestamp=(now() - timedelta(seconds=age)).isoformat(),
+                    **raw)
+        status = unit.cycle()
+    assert status["safe_mode"]["active"] is True
+    [header] = runtime_dirs.ALERTS_DIR.glob("A*.json")
+    assert json.loads(header.read_text())["status"] == "active"
+    assert len(header.with_suffix(".jsonl").read_text().splitlines()) == 2

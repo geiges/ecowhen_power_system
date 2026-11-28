@@ -12,6 +12,7 @@ from flask import Flask, jsonify, request
 
 from .. import discovery, health, paths
 from .actuators import actuators_bp
+from .alerts import alerts_bp
 from .control import control_bp
 from .files import default_endpoints, files_bp
 
@@ -114,6 +115,7 @@ def create_app(bus=None, system_config_path=None, read_only=False) -> Flask:
     app.register_blueprint(actuators_bp, url_prefix="/actuators")
     app.register_blueprint(files_bp, url_prefix="/files")
     app.register_blueprint(control_bp, url_prefix="/control")
+    app.register_blueprint(alerts_bp, url_prefix="/control/alerts")
 
     return app
 

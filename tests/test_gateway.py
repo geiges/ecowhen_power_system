@@ -830,3 +830,162 @@ def test_every_command_lands_in_the_days_command_log(client, runtime_dirs):
         ("multiplus_mode", "False", "4", "system_safety", "too hot", "True")]
     assert rows[1]["accepted"] == "False" and rows[1]["result"].startswith("404")
     assert rows[1]["source"].startswith("http:"), "a caller that names nobody is its address"
+
+
+# --- alerts ------------------------------------------------------------------
+
+def _ticket(paths_mod, n, status="active", snaps=0, started="2026-11-28T11:56:55+01:00"):
+    tid = f"A261128-{n}"
+    header = {"id": tid, "rule": "r", "status": status, "started_at": started,
+              "fields": ["mppt150/DC_0_voltage"], "snapshot_count": snaps}
+    (paths_mod.ALERTS_DIR / f"{tid}.json").write_text(json.dumps(header))
+    (paths_mod.ALERTS_DIR / f"{tid}.jsonl").write_text("".join(
+        json.dumps({"t": f"t{i}", "over": i % 2 == 0,
+                    "state": {"mppt150/DC_0_voltage": 26.0 + i}}) + "\n"
+        for i in range(snaps)))
+    return tid
+
+
+def test_alert_list_merges_acks_and_applies_the_visibility_rule(client, runtime_dirs):
+    a = _ticket(runtime_dirs, 1, "active", started="2026-11-28T10:00:00+01:00")
+    b = _ticket(runtime_dirs, 2, "cleared", started="2026-11-28T11:00:00+01:00")
+    c = _ticket(runtime_dirs, 3, "cleared", started="2026-11-28T12:00:00+01:00")
+    (runtime_dirs.ALERTS_DIR / "A261128-9.json").write_text("{not json")
+    client.post(f"/control/alerts/{a}/ack", json={"by": "me"}, headers=AUTH)   # active+acked
+    client.post(f"/control/alerts/{b}/ack", headers=AUTH)                      # cleared+acked
+
+    body = client.get("/control/alerts", headers=AUTH).get_json()
+    assert [r["id"] for r in body["alerts"]] == [c, a]          # b hidden, newest first
+    assert body["visible_count"] == 2 and body["unacked_count"] == 1
+    assert body["safe_mode"] == {"active": False}
+    assert body["alerts"][1]["acked_by"] == "me"
+
+    everything = client.get("/control/alerts?state=all", headers=AUTH).get_json()
+    assert [r["id"] for r in everything["alerts"]] == [c, b, a]
+    assert client.get("/control/alerts?state=bogus", headers=AUTH).status_code == 400
+
+
+def test_alert_list_reports_safe_mode(client, runtime_dirs):
+    runtime_dirs.SAFE_MODE_PATH.write_text(json.dumps({"active": True}))
+    body = client.get("/control/alerts", headers=AUTH).get_json()
+    assert body["safe_mode"] == {"active": True}
+
+
+def test_alert_series_is_decimated_and_keeps_first_and_last(client, runtime_dirs):
+    tid = _ticket(runtime_dirs, 1, snaps=10)
+    body = client.get(f"/control/alerts/{tid}?max_points=3", headers=AUTH).get_json()
+    s = body["series"]
+    assert s["t"][0] == "t0" and s["t"][-1] == "t9"
+    assert body["points"] == len(s["t"]) <= 4 and body["total"] == 10
+    assert s["mppt150/DC_0_voltage"][0] == 26.0 and s["over"][0] is True
+
+    body = client.get(f"/control/alerts/{tid}?fields=nope", headers=AUTH).get_json()
+    assert body["series"]["nope"] == [None] * 10
+    for bad in ("0", "2001", "x"):
+        r = client.get(f"/control/alerts/{tid}?max_points={bad}", headers=AUTH)
+        assert r.status_code == 400
+
+
+def test_alert_ack_is_idempotent_and_the_first_wins(client, runtime_dirs):
+    tid = _ticket(runtime_dirs, 1)
+    first = client.post(f"/control/alerts/{tid}/ack", json={"by": "dashboard"},
+                        headers=AUTH).get_json()
+    again = client.post(f"/control/alerts/{tid}/ack", json={"by": "someone"},
+                        headers=AUTH).get_json()
+    assert first["acked"] and again["acked_by"] == "dashboard"
+    assert again["acked_at"] == first["acked_at"]
+
+
+def test_alert_delete_refuses_active_and_removes_cleared(client, runtime_dirs):
+    live = _ticket(runtime_dirs, 1, "active")
+    done = _ticket(runtime_dirs, 2, "cleared")
+    client.post(f"/control/alerts/{done}/ack", headers=AUTH)
+    assert client.delete(f"/control/alerts/{live}", headers=AUTH).status_code == 409
+    assert client.delete(f"/control/alerts/{done}", headers=AUTH).get_json() == {
+        "deleted": done}
+    assert not list(runtime_dirs.ALERTS_DIR.glob(f"{done}.*"))
+    assert done not in json.loads(runtime_dirs.ALERT_ACKS_PATH.read_text())
+    assert client.delete(f"/control/alerts/{done}", headers=AUTH).status_code == 404
+
+
+@pytest.mark.parametrize("bad", ["nope", "A261128-x", "..%2F..%2Fetc", "A26112-1"])
+def test_an_unknown_or_malformed_alert_id_is_404(client, bad):
+    url = f"/control/alerts/{bad}"
+    assert client.get(url, headers=AUTH).status_code == 404
+    assert client.post(url + "/ack", headers=AUTH).status_code == 404
+    assert client.delete(url, headers=AUTH).status_code == 404
+
+
+def test_alerts_need_the_key(client):
+    assert client.get("/control/alerts").status_code == 401
+
+
+# --- safe mode ---------------------------------------------------------------
+
+def test_safe_mode_round_trip_and_reentry_keeps_since(client, runtime_dirs):
+    assert client.get("/control/safe_mode", headers=AUTH).get_json()["active"] is False
+    entered = client.put("/control/safe_mode", json={"active": True, "reason": "storm",
+                                                     "source": "dashboard"},
+                         headers=AUTH).get_json()
+    assert entered["active"] and entered["reason"] == "storm"
+    assert entered["source"] == "dashboard" and entered["since"]
+    again = client.put("/control/safe_mode", json={"active": True, "reason": "other"},
+                       headers=AUTH).get_json()
+    assert again["since"] == entered["since"] and again["reason"] == "storm"
+    assert client.get("/control/safe_mode", headers=AUTH).get_json()["active"] is True
+
+
+def test_safe_mode_needs_a_boolean(client):
+    for body in ({}, {"active": "yes"}, {"active": 1}):
+        assert client.put("/control/safe_mode", json=body, headers=AUTH).status_code == 400
+
+
+def test_safe_mode_release_clears_the_users_intent_but_keeps_resets(client, runtime_dirs):
+    client.put("/control/safe_mode", json={"active": True}, headers=AUTH)
+    runtime_dirs.MODE_REQUESTS_PATH.write_text(json.dumps({
+        "modes": ["wallbox"], "resets": {"wallbox": "tok"},
+        "bookings": [{"id": "b", "mode": "wallbox", "start": "2999-01-01T00:00:00+00:00",
+                      "end": "2999-01-02T00:00:00+00:00"}]}))
+    body = client.put("/control/safe_mode", json={"active": False}, headers=AUTH).get_json()
+    assert body["active"] is False
+    intent = json.loads(runtime_dirs.MODE_REQUESTS_PATH.read_text())
+    assert intent["modes"] == [] and intent["bookings"] == []
+    assert intent["resets"] == {"wallbox": "tok"}
+    assert json.loads(runtime_dirs.SAFE_MODE_PATH.read_text())["active"] is False
+
+
+def test_safe_mode_applied_and_converged_come_from_the_status_files(client, runtime_dirs):
+    body = client.get("/control/safe_mode", headers=AUTH).get_json()
+    assert body["applied"] is None and body["converged"] is None
+    assert body["control"] == "down"
+
+    client.put("/control/safe_mode", json={"active": True}, headers=AUTH)
+    status = {"safe_mode": {"active": True, "reason": "x", "chargers_on": True}}
+    runtime_dirs.MODES_STATUS_PATH.write_text(json.dumps(status))
+    services = {"multiplus_ac": {"phase": "satisfied", "target_on": False},
+                "mppt150_charger": {"phase": "satisfied", "target_on": True}}
+    runtime_dirs.SERVICES_STATUS_PATH.write_text(json.dumps({"services": services}))
+    body = client.get("/control/safe_mode", headers=AUTH).get_json()
+    assert body["applied"] is True and body["chargers_on"] is True
+    assert body["converged"] is True
+
+    services["multiplus_ac"]["phase"] = "converging"        # e.g. unreadable
+    runtime_dirs.SERVICES_STATUS_PATH.write_text(json.dumps({"services": services}))
+    assert client.get("/control/safe_mode", headers=AUTH).get_json()["converged"] is False
+
+    status["safe_mode"]["active"] = False
+    runtime_dirs.MODES_STATUS_PATH.write_text(json.dumps(status))
+    assert client.get("/control/safe_mode", headers=AUTH).get_json()["applied"] is False
+
+
+def test_safe_mode_refuses_on_but_allows_off_and_the_chargers(client, runtime_dirs):
+    client.put("/control/safe_mode", json={"active": True}, headers=AUTH)
+    r = client.post("/actuators/multiplus_mode", json={"on": True}, headers=AUTH)
+    assert r.status_code == 409 and "safe mode" in r.get_json()["error"]
+    assert client.post("/actuators/multiplus_mode", json={"on": False},
+                       headers=AUTH).status_code == 200
+    assert client.post("/actuators/mppt150_mode", json={"on": True},
+                       headers=AUTH).status_code == 200
+    [path] = runtime_dirs.DATA_DIR.glob("commands_*.csv")
+    assert any("multiplus_mode" in line and "409" in line
+               for line in path.read_text().splitlines())

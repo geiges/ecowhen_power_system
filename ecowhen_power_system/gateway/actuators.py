@@ -62,6 +62,7 @@ from flask import Blueprint, current_app, jsonify, request
 
 from .. import paths
 from ..config_default import date_format
+from ..control import safe_mode
 from ..control.config import now
 from . import transports
 
@@ -75,6 +76,10 @@ CACHE_MAX_AGE = None        # seconds an entry may be reused; None = it never ex
 # against an actuator that converges instead of failing. Empty this set when the load
 # switch is repaired; the transports below are untouched and still covered by tests.
 DISABLED = {"mppt100_load"}
+
+# Under safe mode `on` is refused with a 409 for everything but the solar chargers,
+# which Control itself switches on below `charge_below_soc`. `off` always passes.
+SAFE_MODE_EXEMPT = {"mppt150_mode", "mppt100_mode"}
 _simulated = {}             # disabled actuator -> the last target it was commanded to
 
 
@@ -242,6 +247,11 @@ def command_actuator(name: str):
         return refused((jsonify({
             "error": "gateway is running read-only — actuation is disabled",
         }), 403))
+
+    if target and name not in SAFE_MODE_EXEMPT and safe_mode.read(paths.SAFE_MODE_PATH):
+        return refused((jsonify({
+            "error": "safe mode active — only switching off is allowed",
+        }), 409))
 
     actuator, err = _lookup(name)
     if err:

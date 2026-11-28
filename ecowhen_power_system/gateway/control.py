@@ -18,6 +18,10 @@ DELETE /control/modes/bookings/<id>     cancel one booking
 GET  /control/config                    control_config.yaml
 PUT  /control/config                    deep-merge a partial update into it
 GET  /control/log?n=50&agent=name       the decision log, most recent last
+GET  /control/safe_mode                 the flag, and whether Control has applied it
+PUT  /control/safe_mode                 {"active": bool, "reason", "source"}; a release
+                                        clears the user's modes and bookings first
+(alert tickets live in gateway/alerts.py, under /control/alerts)
 
 Nothing here talks to Control. The two processes meet through files: this writes
 intent, Control writes status, and neither blocks on the other being up. A mode
@@ -32,7 +36,9 @@ from datetime import datetime
 import yaml
 from flask import Blueprint, current_app, jsonify, request
 
-from .. import paths
+from .. import health, paths
+from ..control import safe_mode
+from ..control.actuation import SAFE_MODE_CHARGERS
 from ..control.config import TZ, ControlConfig, now
 from ..control.decision_log import DecisionLog
 
@@ -310,6 +316,63 @@ def put_control_mode():
     updated.save(paths.CONTROL_CONFIG_PATH)
     # Control picks it up on its next tick — `reload_config` runs every cycle.
     return jsonify({"control_mode": updated.control_mode})
+
+
+def _safe_mode_body() -> dict:
+    flag = _read_json(paths.SAFE_MODE_PATH, {})
+    flag = flag if isinstance(flag, dict) else {}
+    active = safe_mode.read(paths.SAFE_MODE_PATH) is not None
+    status = _read_json(paths.MODES_STATUS_PATH, {}).get("safe_mode")
+    services = _read_json(paths.SERVICES_STATUS_PATH, {}).get("services")
+    applied = chargers = converged = None
+    if isinstance(status, dict):
+        applied = status.get("active") == active
+        chargers = status.get("chargers_on")
+    if active and isinstance(status, dict) and isinstance(services, dict):
+        converged = all(
+            s.get("phase") in ("idle", "satisfied")
+            and s.get("target_on") == (bool(chargers) if n in SAFE_MODE_CHARGERS else False)
+            for n, s in services.items())
+    return {
+        "active": active,
+        "since": flag.get("since"), "source": flag.get("source"),
+        "reason": flag.get("reason"),
+        "control": health.snapshot()["processes"]["control"]["status"],
+        "applied": applied, "chargers_on": chargers, "converged": converged,
+    }
+
+
+@control_bp.get("/safe_mode")
+def get_safe_mode():
+    return jsonify(_safe_mode_body())
+
+
+@control_bp.put("/safe_mode")
+def put_safe_mode():
+    refusal = _refuse_if_read_only()
+    if refusal:
+        return refusal
+    body = request.get_json(silent=True) or {}
+    active = body.get("active")
+    if not isinstance(active, bool):
+        return jsonify({"error": "active must be true or false"}), 400
+
+    if active == (safe_mode.read(paths.SAFE_MODE_PATH) is not None):
+        return jsonify(_safe_mode_body())       # re-entry or re-release: `since` is kept
+
+    t_now = now()
+    if not active:
+        # Intent first, flag second: Control must never see "released" alongside the
+        # old intent, or the wallbox comes straight back. `resets` is carried through.
+        intent = _load_requests()
+        intent["modes"], intent["bookings"] = [], []
+        _save_requests(intent, t_now)
+    _write_json(paths.SAFE_MODE_PATH, {
+        "active": active, "since": t_now.isoformat(),
+        "source": str(body.get("source") or f"http:{request.remote_addr}")[:50],
+        "reason": str(body.get("reason") or "")[:200],
+    })
+    return jsonify(_safe_mode_body())
 
 
 @control_bp.put("/config")
