@@ -43,15 +43,16 @@ class FakeGateway:
     def __init__(self, latency=0, unreachable=()):
         self.actual = {}
         self.commands = []
+        self.context = []           # (actuator, on, source, reason) — the command log's view
         self.reads = []
         self.latency = latency
         self.unreachable = set(unreachable)
         self._pending = {}
 
-    def read(self, actuator, fresh=False):
-        # `fresh` is the real client's "go to the device, not to your memory". There
-        # is no memory here, so every read is already fresh.
-        self.reads.append((actuator, fresh))
+    def read(self, actuator, max_age=None):
+        # `max_age` is the real client's "not from memory older than this". There is
+        # no memory here, so every read is already fresh.
+        self.reads.append((actuator, max_age))
         if actuator in self.unreachable:
             return None
         if actuator in self._pending:
@@ -64,8 +65,9 @@ class FakeGateway:
                 self._pending[actuator] = (target, ticks)
         return self.actual.get(actuator, False)
 
-    def command(self, actuator, on):
+    def command(self, actuator, on, source="", reason=""):
         self.commands.append((actuator, on))
+        self.context.append((actuator, on, source, reason))
         if self.latency == 0:
             self.actual[actuator] = on
         else:
@@ -498,7 +500,7 @@ def test_the_client_speaks_names_and_booleans(monkeypatch):
 
     client = gateway_client.GatewayClient("http://gw:5101", api_key="k")
     assert client.command("multiplus_mode", True) is True
-    assert posted["body"] == {"on": True}, "never an integer — decision #5"
+    assert posted["body"]["on"] is True, "never an integer — decision #5"
     assert posted["url"].endswith("/actuators/multiplus_mode")
     assert client.read("multiplus_mode") is True
 
@@ -668,7 +670,7 @@ def test_an_unreachable_actuator_waits_instead_of_driving_blind(config):
     # And it keeps going to the device: the Gateway answers reads from memory now,
     # and nothing else would ever refresh an entry that reads unknown — a service
     # never writes blind, so it would wait forever on a device that had come back.
-    assert ("multiplus_mode", True) in gateway.reads
+    assert ("multiplus_mode", 0) in gateway.reads
 
 
 def test_an_unreadable_actuator_nobody_wants_is_left_alone(config):
@@ -684,13 +686,13 @@ def test_an_unreadable_actuator_nobody_wants_is_left_alone(config):
         coordinator.tick(config)
 
     assert services["wallbox_charger"].phase == "idle"
-    assert all(fresh is False for _, fresh in gateway.reads)
+    assert all(max_age is None for _, max_age in gateway.reads)
 
     # Wanted, and it goes back to the hardware on the same tick.
     coordinator.set_agent_requests([ModeRequest("wallbox", True, "user_agent")])
     for _ in range(4):
         coordinator.tick(config)
-    assert ("wallbox_relay", True) in gateway.reads
+    assert ("wallbox_relay", 0) in gateway.reads
 
 
 # ---------------------------------------------------------------------------
@@ -1089,11 +1091,12 @@ def wired(fake_bus, bus_values, runtime_dirs, monkeypatch):
     plugs = {}
 
     # One `get`, because `transports.requests` and `gateway_client.requests` are the
-    # same module object: Control's calls carry no params and go to the Gateway, the
-    # Gateway's carry a Tasmota `cmnd` and go to the plug.
+    # same module object: the Gateway's carry a Tasmota `cmnd` and go to the plug,
+    # everything else is Control's (perhaps with a `max_age`) and goes to the Gateway.
     def fake_get(url, params=None, headers=None, timeout=None):
-        if params is None:
-            return _Bridged(http.get(urlsplit(url).path, headers=headers))
+        if not params or "cmnd" not in params:
+            return _Bridged(http.get(urlsplit(url).path, query_string=params,
+                                     headers=headers))
         cmnd = params["cmnd"].split()
         if len(cmnd) > 1:
             plugs[url] = cmnd[1] == "1"
@@ -1323,3 +1326,48 @@ def test_an_unbounded_decision_log_still_grows(tmp_path):
     for i in range(100):
         log.append({"agent": "cycle", "i": i})
     assert len(log.tail(1000)) == 100
+
+
+def test_the_write_at_a_bookings_end_names_the_booking(system):
+    """2026-11-24: the wallbox dropped at 12:00 and nothing could say why.
+
+    The off-write follows a *release*, so nobody holds the service any more — the
+    command must still name who let go, and the booking they let go of.
+    """
+    from ecowhen_power_system.control.coordinator import Booking
+    start = datetime(2026, 11, 24, 10, 0, tzinfo=TZ)
+    end = start + timedelta(hours=2)
+    system.coordinator.set_plan("wallbox_optimal_charge", [
+        Booking(mode="wallbox", start=start, end=end, reason="optimal charge")])
+
+    for _ in range(8):
+        system.coordinator.tick(system.config, start + timedelta(hours=1))
+    assert system.gateway.actual.get("wallbox_relay") is True
+    on = [c for c in system.gateway.context if c[:2] == ("wallbox_relay", True)][0]
+    assert on[2] == "wallbox_charger ← wallbox ← wallbox_optimal_charge"
+
+    for _ in range(4):
+        system.coordinator.tick(system.config, end + timedelta(seconds=2))
+    off = [c for c in system.gateway.context if c[:2] == ("wallbox_relay", False)][0]
+    assert off[2] == "wallbox_charger ← wallbox ← nobody"
+    assert off[3] == ("wallbox: released by wallbox_optimal_charge "
+                      "(booking 10:00–12:00 optimal charge)")
+
+
+def test_a_required_plug_is_not_trusted_from_memory_forever(config):
+    """2026-11-24: the wallbox plug went off behind the Gateway's back and read "on"
+    from its cache for 57 minutes. A wanted actuator caps the cache's age."""
+    from ecowhen_power_system.control.coordinator import ModeRequest
+
+    gateway = FakeGateway()
+    services, modes = actuation.build(gateway, config)
+    coordinator = Coordinator(services, modes)
+    coordinator.set_agent_requests([ModeRequest("wallbox", True, "user")])
+    for _ in range(6):
+        coordinator.tick(config)
+    assert gateway.actual["wallbox_relay"] is True
+    assert ("wallbox_relay", config.services.required_max_age_seconds) in gateway.reads
+
+    gateway.actual["wallbox_relay"] = False       # Tasmota timer, button, reboot…
+    coordinator.tick(config)
+    assert gateway.actual["wallbox_relay"] is True

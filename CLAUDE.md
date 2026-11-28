@@ -91,6 +91,18 @@ Both produced by the Power System, in `RUNTIME_DIR`.
 derived clamp values are `battery/*`. Anything wanting the number the estimator uses reads
 `battery/voltage`.
 
+**`data/commands_YY-MM-DD.csv` is the record of every write**, one row per POST that got
+as far as a target — `time, actuator, on, value_written, source, reason, accepted, result`
+— written, simulated (`DISABLED`) or refused. The **Gateway** writes it, not Control,
+because it is the one writer: a dashboard click in manual mode lands in the same file as
+the coordinator, with `source` = `http:<addr>`. Control names itself in the POST body:
+safety as `system_safety` + its reason, a service as the chain
+`wallbox_charger ← wallbox ← wallbox_optimal_charge` with the mode's `last_change` as
+reason. The write people ask about follows a *release*, when nobody holds the service any
+more, so a service remembers who last let go and a mode remembers what each requester last
+said: `released by wallbox_optimal_charge (booking 10:00–12:00 …)`. Those reason strings
+feed only this log; nothing decides on them. Unbounded, and it only grows on a write.
+
 Durable: `soc_state.json`, `mode_requests.json`, `control_config.yaml`, `control_log.jsonl`,
 the CSVs. Everything else is regenerated at startup. `control_log.jsonl` is the one durable
 file that is *bounded* rather than kept — `log_max_entries` (200), trimmed amortised, so it
@@ -366,11 +378,14 @@ lengthening one past ~8 minutes means raising this too.
   second tick, which is exactly what the cache is for. **Two things go back to the hardware** —
   a POST to that actuator (it drops the entry, which is why convergence still verifies), and
   `?max_age=<seconds>`. A **failure is remembered like any other answer**, or an unreachable
-  plug is retried every tick and nothing is saved. Control asks `max_age=0` in one place:
-  `ActuatorService.read_actual_on`, when a read came back *unknown* and something requires the
-  service — nothing else would ever refresh that entry, since a service never drives blind.
-  The cost is that a device changed behind the Gateway's back (the plug's physical button, a
-  power cut) stays wrong until something writes it. A cached body carries `cached: true` and
+  plug is retried every tick and nothing is saved. Control passes `max_age` from one place,
+  `ActuatorService.read_actual_on`, and only for a service something *requires*: at most
+  `services.required_max_age_seconds` (300) old, and `0` when that came back *unknown* —
+  nothing else would refresh it, since a service never drives blind. Without the 300 s cap
+  a plug switched off behind the Gateway's back (its button, a Tasmota timer, a reboot)
+  read "on" from memory until the next write — the wallbox sat dead for 57 min that way on
+  2026-11-24. An actuator nobody requires is still never re-read, so the cost of an
+  unreachable plug stays off the tick. A cached body carries `cached: true` and
   `age_seconds`.
 - **`hardware = None` means "real component, nothing on the bus reports it"** (the battery,
   for one). Anything iterating `psystem.values()` and touching the bus must skip those.
@@ -477,7 +492,7 @@ would break the single-producer rule on that file.
 ## Working here
 
 ```bash
-uv run python -m pytest tests/     # 225 tests, green. Keep it that way.
+uv run python -m pytest tests/     # 233 tests, green. Keep it that way.
 uv run ecops-power-system --once   # single poll; --no-startup-sequence to never write the bus
 uv run ecops-control --dry-run     # run every agent, command nothing
 uv run ecops-logger --once

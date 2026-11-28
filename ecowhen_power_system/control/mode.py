@@ -81,24 +81,49 @@ class Mode(ABC):
             self.blocked_by = list(blocked_by)
         self._requesters = set()
         self._blockers = set()
+        self._reasons = {}          # requester/blocker -> what it said, for the command log
+        self.last_change = ""       # the latest edge, e.g. "released by user"
         self._state = ModeState.INACTIVE
         self._detail = ""
 
     # --- who wants this, and who forbids it ---------------------------------
 
-    def request(self, source: str) -> None:
+    # The `reason`s and `last_change` exist only so a write can say why it happened
+    # (`explain`); nothing decides on them. An edge records what the source last
+    # said, so "released by X" still names the booking that just ended.
+
+    def _edge(self, verb, source):
+        said = self._reasons.get(source)
+        self.last_change = f"{verb} {source}" + (f" ({said})" if said else "")
+
+    def request(self, source: str, reason: str = "") -> None:
         """Add a requester ("user", or an agent name). Idempotent."""
-        self._requesters.add(source)
+        self._reasons[source] = reason
+        if source not in self._requesters:
+            self._requesters.add(source)
+            self._edge("requested by", source)
 
     def release(self, source: str) -> None:
-        self._requesters.discard(source)
+        if source in self._requesters:
+            self._requesters.discard(source)
+            self._edge("released by", source)
 
-    def block(self, source: str) -> None:
+    def block(self, source: str, reason: str = "") -> None:
         """Forbid this mode on behalf of `source`. Idempotent."""
-        self._blockers.add(source)
+        if source not in self._blockers:
+            self._blockers.add(source)
+            self.last_change = f"blocked by {source}" + (f" ({reason})" if reason else "")
 
     def unblock(self, source: str) -> None:
-        self._blockers.discard(source)
+        if source in self._blockers:
+            self._blockers.discard(source)
+            self.last_change = f"unblocked by {source}"
+
+    def explain(self) -> str:
+        """`wallbox ← user` (plus any blockers) — the command log's source chain."""
+        who = ", ".join(sorted(self._requesters)) or "nobody"
+        blocked = f", blocked by {', '.join(sorted(self._blockers))}" if self._blockers else ""
+        return f"{self.name} ← {who}{blocked}"
 
     @property
     def requesters(self) -> set:

@@ -814,3 +814,19 @@ def test_read_only_refuses_mode_and_config_changes(fake_bus, system_config_file,
                          headers=AUTH).status_code == 403
     assert client.put("/control/config", headers=AUTH, json={}).status_code == 403
     assert client.get("/control/modes/requests", headers=AUTH).status_code == 200
+
+
+def test_every_command_lands_in_the_days_command_log(client, runtime_dirs):
+    """Who switched it, and why — one row per write, accepted or not."""
+    import csv
+    client.post("/actuators/multiplus_mode", headers=AUTH,
+                json={"on": False, "source": "system_safety", "reason": "too hot"})
+    client.post("/actuators/no_such_thing", headers=AUTH, json={"on": True})
+
+    [path] = runtime_dirs.DATA_DIR.glob("commands_*.csv")
+    rows = list(csv.DictReader(path.open()))
+    assert [(r["actuator"], r["on"], r["value_written"], r["source"], r["reason"],
+             r["accepted"]) for r in rows[:1]] == [
+        ("multiplus_mode", "False", "4", "system_safety", "too hot", "True")]
+    assert rows[1]["accepted"] == "False" and rows[1]["result"].startswith("404")
+    assert rows[1]["source"].startswith("http:"), "a caller that names nobody is its address"

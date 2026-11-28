@@ -156,6 +156,12 @@ class ServicesConfig(_FromDict):
     # A charger nobody asked about should be charging, so `dc_solar` only ever
     # switches them on while this stands. Set it False to let the mode decide.
     mppt_charger_default_on: bool = True
+    # How stale a reading of an actuator something *requires* may be. The Gateway
+    # only learns of a plug switched behind its back (its button, a Tasmota timer,
+    # a reboot) by asking, and until it asks Control believes it is still on — on
+    # 2026-11-24 the wallbox sat dead for 57 min reading "on". Rest actuators are
+    # never re-read: an unreachable plug costs seconds per ask.
+    required_max_age_seconds: float = 300.0
 
 
 @dataclass

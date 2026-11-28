@@ -29,17 +29,17 @@ class GatewayClient:
         key = self._api_key if self._api_key is not None else os.environ.get(API_KEY_ENV, "")
         return {"X-API-Key": key} if key else {}
 
-    def read(self, actuator: str, fresh: bool = False):
+    def read(self, actuator: str, max_age: float = None):
         """True / False / None. None means unknown — wait, do not act.
 
-        The Gateway answers from what it last read unless `fresh`, which asks it to
-        go to the device. It is the only writer, so its memory is right about
+        The Gateway answers from what it last read unless that reading is older than
+        `max_age` seconds (0 = go to the device now). It is the only writer, so its memory is right about
         everything except a human at the hardware — and after every write it has no
         memory to answer from, which is what keeps convergence honest.
         """
         try:
             resp = requests.get(f"{self.base_url}/actuators/{actuator}",
-                                params={"max_age": 0} if fresh else None,
+                                params=None if max_age is None else {"max_age": max_age},
                                 headers=self._headers(), timeout=self.timeout)
             resp.raise_for_status()
             self._errors.pop(actuator, None)
@@ -53,15 +53,20 @@ class GatewayClient:
                 self._errors[actuator] = str(exc)
             return None
 
-    def command(self, actuator: str, on: bool) -> bool:
+    def command(self, actuator: str, on: bool, source: str = "control",
+                reason: str = "") -> bool:
         """Drive the actuator. True if the Gateway accepted the write.
+
+        `source`/`reason` go into the Gateway's per-day `commands_*.csv` — who wanted
+        this write and why, which the decision log is too short to answer.
 
         Acceptance is not confirmation: a POST reports what it wrote and does not read
         back. Verification is the next `read`, one tick later, on purpose.
         """
         try:
             resp = requests.post(f"{self.base_url}/actuators/{actuator}",
-                                 json={"on": bool(on)},
+                                 json={"on": bool(on), "source": source,
+                                       "reason": reason},
                                  headers=self._headers(), timeout=self.timeout)
             resp.raise_for_status()
             return True

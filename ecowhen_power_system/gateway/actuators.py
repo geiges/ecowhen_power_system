@@ -55,10 +55,14 @@ cannot distinguish "auto" from running, so the current on /Load/I does it. Such 
 read is total: `on` is true or false, null only when the hardware is unreadable. That
 matters because a service treats null as "wait", with no retry budget and no timeout.
 """
+import csv
 import time
 
 from flask import Blueprint, current_app, jsonify, request
 
+from .. import paths
+from ..config_default import date_format
+from ..control.config import now
 from . import transports
 
 actuators_bp = Blueprint("actuators", __name__)
@@ -187,31 +191,68 @@ def read_actuator(name: str):
     return jsonify(body), status
 
 
+COMMAND_LOG_FIELDS = ["time", "actuator", "on", "value_written", "source", "reason",
+                      "accepted", "result"]
+
+
+def _log_command(name, target, source, reason, accepted, result, written=None):
+    """One row per POST that got as far as a target: written, simulated or refused.
+
+    Here and not in Control, because this is the one writer — a dashboard click or a
+    curl in manual mode lands in the same file as the coordinator. Unbounded and split
+    by day, unlike control_log.jsonl: it only grows when something is written.
+    """
+    t = now()
+    path = paths.DATA_DIR / f"commands_{t.strftime(date_format)}.csv"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        new = not path.exists()
+        with open(path, "a", newline="") as f:
+            writer = csv.writer(f)
+            if new:
+                writer.writerow(COMMAND_LOG_FIELDS)
+            writer.writerow([t.isoformat(timespec="seconds"), name, target, written,
+                             source, reason, accepted, result])
+    except OSError as exc:
+        # Never let the audit trail block the write it is auditing.
+        current_app.logger.error("command log %s: %s", path, exc)
+
+
 @actuators_bp.post("/<name>")
 def command_actuator(name: str):
+    body = request.get_json(silent=True) or {}
+    target = body.get("on")
+    if not isinstance(target, bool):
+        return jsonify({"error": "body must be {\"on\": true|false}"}), 400
+    # Control names itself; anything else (dashboard, curl) is whoever connected.
+    source = str(body.get("source") or f"http:{request.remote_addr}")
+    reason = str(body.get("reason") or "")
+
+    def refused(resp):
+        payload, status = resp
+        _log_command(name, target, source, reason, False,
+                     f"{status}: {payload.get_json().get('error')}")
+        return resp
+
     if current_app.config.get("READ_ONLY"):
         # Set while validating against a device whose old system is still live.
         # Two writers on one actuator is the one genuinely dangerous failure mode
         # in this rebuild, so the guard is structural rather than a promise to
         # remember not to POST.
-        return jsonify({
+        return refused((jsonify({
             "error": "gateway is running read-only — actuation is disabled",
-        }), 403
-
-    body = request.get_json(silent=True) or {}
-    target = body.get("on")
-    if not isinstance(target, bool):
-        return jsonify({"error": "body must be {\"on\": true|false}"}), 400
+        }), 403))
 
     actuator, err = _lookup(name)
     if err:
-        return err
+        return refused(err)
 
     ep = actuator["write"]
     if name in DISABLED:
         _simulated[name] = target
         current_app.logger.info("actuator %s is disabled — recorded %s, wrote nothing",
                                 name, target)
+        _log_command(name, target, source, reason, True, "simulated")
         return jsonify({"actuator": name, "on": target, "value_written": None,
                         "disabled": True})
 
@@ -222,7 +263,9 @@ def command_actuator(name: str):
     # next read goes to the device — which is also what makes convergence verify.
     _state().pop(name, None)
     if error:
-        return jsonify({"error": error}), 502
+        return refused((jsonify({"error": error}), 502))
 
-    current_app.logger.info("commanded %s -> %s (wrote %s)", name, target, written)
+    current_app.logger.info("commanded %s -> %s (wrote %s) by %s",
+                            name, target, written, source)
+    _log_command(name, target, source, reason, True, "ok", written)
     return jsonify({"actuator": name, "on": target, "value_written": written})

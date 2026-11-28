@@ -103,9 +103,6 @@ class Plan:
     bookings: list = field(default_factory=list)
     generated_at: datetime = None
 
-    def active_modes(self, t: datetime) -> set:
-        return {b.mode for b in self.bookings if b.covers(t)}
-
 
 USER = "user"
 
@@ -321,17 +318,19 @@ class Coordinator:
         for plan in self._plans.values():
             plan.bookings = [b for b in plan.bookings if b.end > t_now]
 
-    def _wanted_by(self, name: str, user_wants: set, t_now) -> set:
-        sources = {USER} if name in user_wants else set()
-        sources |= {
-            r.agent for r in self._agent_requests if r.mode == name and r.active
-        }
+    def _wanted_by(self, name: str, user_wants: set, t_now) -> dict:
+        """source -> why. The why only feeds the command log; the keys decide."""
+        sources = {USER: "standing want"} if name in user_wants else {}
+        sources.update({
+            r.agent: r.reason for r in self._agent_requests if r.mode == name and r.active
+        })
         # Requesters union — any source is enough. Saying "not" is the second pass,
         # `_apply_blocks`, which runs once every mode's positives are known.
-        sources |= {
-            agent for agent, plan in self._plans.items()
-            if name in plan.active_modes(t_now)
-        }
+        for agent, plan in self._plans.items():
+            for b in plan.bookings:
+                if b.mode == name and b.covers(t_now):
+                    sources.setdefault(agent, f"booking {b.start:%H:%M}–{b.end:%H:%M}"
+                                              + (f" {b.reason}" if b.reason else ""))
         return sources
 
     def _apply_requests(self, t_now) -> None:
@@ -351,10 +350,13 @@ class Coordinator:
             # the planning agents worked out — when the inhibit clears, the bookings
             # that still cover `now` take effect again by themselves.
             for mode in self.modes.values():
+                held = bool(mode.requesters)
                 for source in list(mode.requesters):
                     mode.release(source)
                 for source in list(mode.blockers):
                     mode.unblock(source)      # nothing is running; nothing to forbid
+                if held:
+                    mode.last_change = f"inhibit: {self._inhibit_reason}"
             return
 
         user_wants = self.read_user_requests()
@@ -364,10 +366,10 @@ class Coordinator:
             # mode by saying nothing. Merging would leave a mode latched on forever
             # the first time an agent fell silent (or got disabled).
             wanted = self._wanted_by(name, user_wants, t_now)
-            for source in mode.requesters - wanted:
+            for source in mode.requesters - wanted.keys():
                 mode.release(source)
-            for source in wanted:
-                mode.request(source)
+            for source, reason in wanted.items():
+                mode.request(source, reason)
 
         self._apply_blocks()
 
@@ -383,25 +385,26 @@ class Coordinator:
         wallbox, not a tick later once the wallbox is up.
         """
         for name, mode in self.modes.items():
-            blockers = {b.agent for b in self._agent_blocks if b.mode == name}
+            blockers = {b.agent: b.reason for b in self._agent_blocks if b.mode == name}
             # `blocked_by` names other modes, and asymmetrically: only one side
             # declares the exclusion, and that declaration *is* the priority — the
             # one that yields is the one that says so. Held from the moment the
             # other is wanted until it is fully back down, so the two do not
             # overlap while one of them is still winding up or down.
-            blockers |= {
-                f"mode:{other}" for other in mode.blocked_by
+            blockers.update({
+                f"mode:{other}": f"{other} is wanted or winding down"
+                for other in mode.blocked_by
                 if other in self.modes and (
                     self.modes[other].requested
                     # ModeState is a str enum, and this module imports nothing from
                     # the package on purpose — see the file docstring.
                     or self.modes[other].state != "inactive"
                 )
-            }
-            for source in mode.blockers - blockers:
+            })
+            for source in mode.blockers - blockers.keys():
                 mode.unblock(source)
-            for source in blockers:
-                mode.block(source)
+            for source, reason in blockers.items():
+                mode.block(source, reason)
 
     def schedule(self, t_now=None) -> dict:
         """The calendar: every outstanding booking, flat, most imminent first.

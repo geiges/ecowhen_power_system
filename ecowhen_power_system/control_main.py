@@ -165,7 +165,8 @@ class ControlUnit:
         for command in result.commands:
             print(f"[control] SAFETY: {command.actuator} -> "
                   f"{'on' if command.on else 'off'} ({command.reason})")
-            self.gateway.command(command.actuator, command.on)
+            self.gateway.command(command.actuator, command.on,
+                                 source=result.agent_name, reason=command.reason)
 
         if result.inhibit:
             self.coordinator.inhibit(result.inhibit)

@@ -51,6 +51,8 @@ class ActuatorService(SystemService):
         super().__init__(name=name, default_on=default_on, **kw)
         self.actuator = actuator
         self.gateway = gateway
+        self.modes = {}             # set by `build`; only for the command log's source
+        self._last_requirer = None
 
     def read_actual_on(self, config):
         """The Gateway's remembered reading — the hardware only when it must be.
@@ -61,13 +63,30 @@ class ActuatorService(SystemService):
         write it (a service never drives blind), so nothing would ever refresh the
         entry and the service would wait forever on a device that may have come back.
         """
-        on = self.gateway.read(self.actuator)
-        if on is None and self.required_by:
-            return self.gateway.read(self.actuator, fresh=True)
+        if not self.required_by:
+            return self.gateway.read(self.actuator)
+        # Wanted: memory is trusted only for so long, because a plug switched off
+        # behind the Gateway's back would otherwise read "on" until the next write.
+        on = self.gateway.read(self.actuator,
+                               max_age=config.services.required_max_age_seconds)
+        if on is None:
+            on = self.gateway.read(self.actuator, max_age=0)
         return on
 
+    def release(self, requirer):
+        if requirer in self._requirers:
+            self._last_requirer = requirer
+        super().release(requirer)
+
     def drive(self, on, config):
-        return self.gateway.command(self.actuator, on)
+        # Who holds it, or — for the write that follows a release, which is the one
+        # people ask about — who last let go. Nobody ever: it is the default.
+        held = sorted(self._requirers) or [self._last_requirer] * bool(self._last_requirer)
+        modes = [self.modes[m] for m in held if m in self.modes]
+        source = " | ".join(f"{self.name} ← {m.explain()}" for m in modes) or (
+            f"{self.name} ← default_on={self.default_on}")
+        reason = "; ".join(f"{m.name}: {m.last_change}" for m in modes if m.last_change)
+        return self.gateway.command(self.actuator, on, source=source, reason=reason)
 
 
 class ServiceMode(Mode):
@@ -180,4 +199,6 @@ def build(gateway, config):
                         required_services=["mppt150_charger", "mppt100_charger"]),
         )
     }
+    for service in services.values():
+        service.modes = modes
     return services, modes
