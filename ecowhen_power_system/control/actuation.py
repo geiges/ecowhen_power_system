@@ -38,10 +38,16 @@ a retry budget, a `failed` phase and readback verification, which `apply_primary
 never had — it re-POSTed forever and never failed.
 
 There is still no way to *forbid* a service. Safety blocks the mode; the primary is
-released by the state machine below and the service reverts on its own count.
+released by the state machine below and the service reverts on its own count. The
+single exception is safe mode's `SystemService.force`, applied by the coordinator to
+every service at once, never to one.
 """
 from .mode import Mode
 from .service import SystemService
+
+# The services safe mode may keep on — and only while the battery needs charging
+# (`safe_mode.chargers_on`). Everything else is forced off.
+SAFE_MODE_CHARGERS = ("mppt150_charger", "mppt100_charger")
 
 
 class ActuatorService(SystemService):
@@ -63,7 +69,9 @@ class ActuatorService(SystemService):
         write it (a service never drives blind), so nothing would ever refresh the
         entry and the service would wait forever on a device that may have come back.
         """
-        if not self.required_by:
+        # Forced counts as wanted: in safe mode a plug switched on by its button
+        # must be seen, or it would read "off" from memory until the next write.
+        if not self.required_by and self.forced is None:
             return self.gateway.read(self.actuator)
         # Wanted: memory is trusted only for so long, because a plug switched off
         # behind the Gateway's back would otherwise read "on" until the next write.
@@ -79,6 +87,10 @@ class ActuatorService(SystemService):
         super().release(requirer)
 
     def drive(self, on, config):
+        if self.forced is not None:
+            return self.gateway.command(self.actuator, on,
+                                        source=f"{self.name} ← safe_mode",
+                                        reason=self.force_reason or "")
         # Who holds it, or — for the write that follows a release, which is the one
         # people ask about — who last let go. Nobody ever: it is the default.
         held = sorted(self._requirers) or [self._last_requirer] * bool(self._last_requirer)

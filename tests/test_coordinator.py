@@ -840,3 +840,50 @@ def test_bookings_that_have_ended_leave_the_schedule(tmp_path):
 
     coord.tick(CONFIG, T0 + timedelta(hours=3))
     assert json.loads(schedule_path.read_text())["bookings"] == []
+
+
+# --- safe mode ---------------------------------------------------------------
+
+def test_force_zeroes_the_budget_only_when_it_changes():
+    service = FakeService("plug", accepts=False)      # drives, never switches
+    service.require("mode")
+    for _ in range(service.max_attempts + 1):
+        service.reconcile(CONFIG)
+    assert service.phase == ServicePhase.FAILED
+
+    service.force(True)                   # None -> True is a change: fresh budget
+    assert service.target_on is True and service._attempts == 0
+    for _ in range(service.max_attempts + 1):
+        service.reconcile(CONFIG)
+    assert service.phase == ServicePhase.FAILED
+
+    service.force(True)                               # unchanged: still burnt
+    service.reconcile(CONFIG)
+    assert service.phase == ServicePhase.FAILED
+    assert service._attempts == service.max_attempts
+
+    service.force(False)                              # a change: a fresh budget
+    assert service._attempts == 0 and service.target_on is False
+    assert service.status().to_dict()["forced"] is False
+    service.force(None)
+    assert service.target_on is True, "lifted: back to its requirers"
+
+
+def test_safe_mode_is_in_the_status_and_the_persisted_file(tmp_path):
+    modes_path = tmp_path / "modes_status.json"
+    coord, services, _ = build(
+        {"wallbox": dict(required_services=["ac_inverter", "charger"])},
+        {"ac_inverter": dict(), "charger": dict()},
+        modes_status_path=modes_path,
+    )
+    activate(coord, "wallbox")
+    assert coord.status()["safe_mode"] == {"active": False, "reason": None,
+                                           "chargers_on": False}
+
+    coord.set_safe_mode("dashboard: storm", keep_on=["charger"])
+    status = coord.tick(CONFIG)
+    expected = {"active": True, "reason": "dashboard: storm", "chargers_on": True}
+    assert status["safe_mode"] == expected
+    assert json.loads(modes_path.read_text())["safe_mode"] == expected
+    assert services["ac_inverter"].target_on is False
+    assert services["charger"].target_on is True

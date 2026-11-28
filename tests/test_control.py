@@ -1371,3 +1371,204 @@ def test_a_required_plug_is_not_trusted_from_memory_forever(config):
     gateway.actual["wallbox_relay"] = False       # Tasmota timer, button, reboot…
     coordinator.tick(config)
     assert gateway.actual["wallbox_relay"] is True
+
+
+# ---------------------------------------------------------------------------
+# Safe mode — everything off, the chargers only while the battery needs them
+# ---------------------------------------------------------------------------
+
+ACTUATORS = ("multiplus_mode", "mppt100_load", "mppt150_mode", "mppt100_mode",
+             "wallbox_relay", "ac_inverter_relay", "ac_other_relay")
+CHARGERS = ("mppt150_mode", "mppt100_mode")
+
+
+def set_safe_mode(paths_mod, active=True, text=None):
+    """safe_mode.json as the Gateway writes it."""
+    paths_mod.SAFE_MODE_PATH.write_text(text if text is not None else json.dumps(
+        {"active": active, "since": now().isoformat(), "source": "test",
+         "reason": "drill"}))
+
+
+def switched_on(gateway):
+    return {a for a in ACTUATORS if gateway.actual.get(a)}
+
+
+def wallbox_up(unit, runtime_dirs):
+    """The user's wallbox running, the chargers on their default — the state safe
+    mode has to tear down."""
+    write_state(runtime_dirs)
+    unit.agents = []
+    runtime_dirs.MODE_REQUESTS_PATH.write_text(json.dumps({"modes": ["wallbox"]}))
+    for _ in range(6):
+        unit.cycle()
+    assert {"wallbox_relay", "multiplus_mode", *CHARGERS} <= switched_on(unit.gateway)
+
+
+def test_safe_mode_drives_every_service_off_even_the_chargers(unit, runtime_dirs):
+    wallbox_up(unit, runtime_dirs)                  # SOC 0.8, chargers default_on
+
+    set_safe_mode(runtime_dirs)
+    for _ in range(4):
+        status = unit.cycle()
+
+    assert switched_on(unit.gateway) == set()
+    assert status["safe_mode"] == {"active": True, "reason": "test: drill",
+                                   "chargers_on": False}
+    assert all(s["target_on"] is False and s["forced"] is False
+               for s in status["services"].values())
+    assert status["modes"]["wallbox"]["state"] == "inactive"
+    assert status["modes"]["wallbox"]["requesters"] == [], \
+        "the user's standing want is ignored while safe"
+    off = [c for c in unit.gateway.context if c[:2] == ("wallbox_relay", False)][-1]
+    assert off[2] == "wallbox_charger ← safe_mode"
+    assert off[3] == "safe mode: test: drill"
+
+
+def test_safe_mode_releases_a_failed_mode_and_a_burnt_budget_drives_again(system,
+                                                                         monkeypatch):
+    gw = system.gateway
+    stuck = {"multiplus_mode", "ac_inverter_relay"}
+    real = gw.command
+
+    def command(actuator, on, source="", reason=""):
+        if actuator in stuck:                       # accepted, and ignored
+            gw.commands.append((actuator, on))
+            return True
+        return real(actuator, on, source, reason)
+
+    monkeypatch.setattr(gw, "command", command)
+    gw.actual["ac_inverter_relay"] = True          # on behind Control's back
+    want(system, ("wallbox", "user"))
+    assert tick_until(system, lambda: system.modes["wallbox"].state == "failed", 12)
+    assert system.services["multiplus_ac"].required_by == {"wallbox"}, \
+        "failed holds its prerequisite"
+    assert system.services["deye_inverter"].phase == "failed"
+
+    stuck.clear()                                   # the hardware would obey now
+    system.coordinator.set_safe_mode("test: drill")
+    assert tick_until(system, lambda: gw.actual["ac_inverter_relay"] is False, 4), \
+        "the forced target gets a fresh budget"
+    assert system.modes["wallbox"].state == "inactive"
+    assert system.services["multiplus_ac"].required_by == set()
+
+
+def test_safe_mode_beats_manual(unit, runtime_dirs):
+    wallbox_up(unit, runtime_dirs)
+    unit.config.control_mode = "manual"
+    unit.reload_config = lambda: None
+
+    set_safe_mode(runtime_dirs)
+    for _ in range(4):
+        status = unit.cycle()
+
+    assert status["control_mode"] == "manual"
+    assert switched_on(unit.gateway) == set()
+
+
+def test_a_restart_in_safe_mode_drives_everything_off(runtime_dirs, config):
+    from ecowhen_power_system.control_main import ControlUnit
+
+    gateway = FakeGateway()
+    gateway.actual = {a: True for a in ACTUATORS}
+    set_safe_mode(runtime_dirs)
+    write_state(runtime_dirs)
+
+    unit = ControlUnit(config, gateway=gateway)
+    unit.forecast_provider = SimpleNamespace(get=lambda: None)
+    unit.agents = []
+    unit.cycle()
+    unit.cycle()
+
+    assert switched_on(gateway) == set()
+
+
+def test_safetys_cooling_request_is_ignored_in_safe_mode(unit, runtime_dirs, monkeypatch):
+    from ecowhen_power_system.control.agents.base import AgentResult
+    from ecowhen_power_system.control.coordinator import ModeRequest
+
+    write_state(runtime_dirs)
+    unit.agents = []
+    monkeypatch.setattr(unit.safety, "run", lambda projection, cfg: AgentResult(
+        agent_name="system_safety", rationale="hot",
+        requests=[ModeRequest("cooling", True, "system_safety")]))
+    for _ in range(3):
+        unit.cycle()
+    assert unit.modes["cooling"].state == "active"      # it works when not safe
+
+    set_safe_mode(runtime_dirs)
+    for _ in range(3):
+        unit.cycle()
+    assert unit.modes["cooling"].requesters == set()
+    assert unit.gateway.actual["mppt100_load"] is False
+
+
+def test_safe_mode_chargers_follow_the_soc_hysteresis(unit, runtime_dirs):
+    unit.agents = []
+    set_safe_mode(runtime_dirs)
+
+    def at(**state):
+        write_state(runtime_dirs, **state)
+        for _ in range(2):
+            status = unit.cycle()
+        assert switched_on(unit.gateway) <= set(CHARGERS), "nothing else, ever"
+        on = status["safe_mode"]["chargers_on"]
+        assert {a: bool(unit.gateway.actual.get(a)) for a in CHARGERS} == dict.fromkeys(
+            CHARGERS, on)
+        return on
+
+    assert at(SOC_counted=0.14) is True
+    assert at(SOC_counted=0.20) is True, "still charging inside the band"
+    assert at(SOC_counted=0.25) is False
+    assert at(SOC_counted=0.20) is False, "and not again until below the lower"
+    assert at(timestamp=(now() - timedelta(hours=1)).isoformat()) is True, \
+        "no usable SOC: charge"
+
+
+def test_the_safe_mode_file_fails_closed(tmp_path):
+    from ecowhen_power_system.control import safe_mode
+
+    path = tmp_path / "safe_mode.json"
+    assert safe_mode.read(path) is None
+    path.write_text(json.dumps({"active": False}))
+    assert safe_mode.read(path) is None
+    path.write_text(json.dumps({"active": True, "source": "dashboard", "reason": "storm"}))
+    assert safe_mode.read(path) == "dashboard: storm"
+    for bad in ("{not json", "", json.dumps({"active": "yes"}), json.dumps([True])):
+        path.write_text(bad)
+        assert safe_mode.read(path) == safe_mode.UNREADABLE, bad
+
+
+def test_a_corrupt_safe_mode_file_is_safe_mode(unit, runtime_dirs):
+    write_state(runtime_dirs)
+    unit.agents = []
+    set_safe_mode(runtime_dirs, text="{trunc")
+    status = unit.cycle()
+    assert status["safe_mode"]["active"] is True
+    assert status["safe_mode"]["reason"] == "safe_mode.json unreadable"
+
+
+def test_after_release_only_the_chargers_default_comes_back(unit, runtime_dirs):
+    wallbox_up(unit, runtime_dirs)
+    set_safe_mode(runtime_dirs)
+    for _ in range(3):
+        unit.cycle()
+
+    # The Gateway's release: user intent cleared first, then the flag.
+    runtime_dirs.MODE_REQUESTS_PATH.write_text(json.dumps({"modes": [], "bookings": []}))
+    set_safe_mode(runtime_dirs, active=False)
+    for _ in range(4):
+        status = unit.cycle()
+
+    assert status["safe_mode"]["active"] is False
+    assert switched_on(unit.gateway) == set(CHARGERS), "default_on, nothing else"
+    assert all(s["forced"] is None for s in status["services"].values())
+
+
+def test_safe_mode_knobs_are_validated():
+    assert ControlConfig().safe_mode.charge_below_soc == 0.15
+    assert ControlConfig().safe_mode.charge_until_soc == 0.25
+    cfg = ControlConfig.from_dict({"safe_mode": {"charge_until_soc": 0.4}})
+    assert cfg.safe_mode.charge_until_soc == 0.4
+    with pytest.raises(ValueError, match="safe_mode"):
+        ControlConfig.from_dict({"safe_mode": {"charge_below_soc": 0.3,
+                                               "charge_until_soc": 0.2}})

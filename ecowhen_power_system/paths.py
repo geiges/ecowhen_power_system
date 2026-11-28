@@ -49,6 +49,10 @@ SOC_STATE_PATH = DATA_DIR / "soc_state.json"
 ALERTS_DIR = DATA_DIR / "alerts"
 # Who acknowledged which ticket. Written by the Gateway only.
 ALERT_ACKS_PATH = DATA_DIR / "alert_acks.json"
+# Safe mode's on/off flag. Written only by the Gateway, read by Control every tick
+# and by the Gateway on every actuator write. Durable: safe mode entered before a
+# reboot must still hold after it. See `control/safe_mode.py`.
+SAFE_MODE_PATH = DATA_DIR / "safe_mode.json"
 
 
 def ensure_dirs() -> None:
