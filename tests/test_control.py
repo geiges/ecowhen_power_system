@@ -1354,6 +1354,37 @@ def test_the_write_at_a_bookings_end_names_the_booking(system):
                       "(booking 10:00–12:00 optimal charge)")
 
 
+def test_a_forced_plug_nobody_requires_is_still_reread(config):
+    """Safe mode: nothing requires the wallbox, but it is forced off. A plug switched
+    on at its button must be seen, so the read caps the cache's age like a wanted
+    one does — otherwise memory says "off" until the next write, which never comes."""
+    gateway = FakeGateway()
+    services, modes = actuation.build(gateway, config)
+    coordinator = Coordinator(services, modes)
+    coordinator.set_safe_mode("test: drill")
+    coordinator.tick(config)
+
+    assert not services["wallbox_charger"].required_by
+    assert ("wallbox_relay", config.services.required_max_age_seconds) in gateway.reads
+
+    gateway.actual["wallbox_relay"] = True        # the button
+    coordinator.tick(config)
+    assert gateway.actual["wallbox_relay"] is False
+
+
+def test_a_forced_plug_that_cannot_be_read_is_converging_not_idle(config):
+    """Unknown in safe mode is not known to be off: it must not read as settled."""
+    gateway = FakeGateway(unreachable=["wallbox_relay"])
+    services, modes = actuation.build(gateway, config)
+    coordinator = Coordinator(services, modes)
+    coordinator.set_safe_mode("test: drill")
+    for _ in range(2):
+        coordinator.tick(config)
+
+    assert services["wallbox_charger"].phase == "converging"
+    assert ("wallbox_relay", True) not in gateway.commands
+
+
 def test_a_required_plug_is_not_trusted_from_memory_forever(config):
     """2026-11-24: the wallbox plug went off behind the Gateway's back and read "on"
     from its cache for 57 minutes. A wanted actuator caps the cache's age."""
@@ -1464,6 +1495,13 @@ def test_safe_mode_beats_manual(unit, runtime_dirs):
     assert status["control_mode"] == "manual"
     assert switched_on(unit.gateway) == set()
 
+    # R-11: released in manual, the services stop showing the override at once,
+    # even though nothing reconciles until auto.
+    set_safe_mode(runtime_dirs, active=False)
+    status = unit.cycle()
+    assert all(s["forced"] is None for s in status["services"].values())
+    assert unit.gateway.commands[-1][1] is False, "and nothing was driven"
+
 
 def test_a_restart_in_safe_mode_drives_everything_off(runtime_dirs, config):
     from ecowhen_power_system.control_main import ControlUnit
@@ -1522,6 +1560,47 @@ def test_safe_mode_chargers_follow_the_soc_hysteresis(unit, runtime_dirs):
     assert at(SOC_counted=0.20) is False, "and not again until below the lower"
     assert at(timestamp=(now() - timedelta(hours=1)).isoformat()) is True, \
         "no usable SOC: charge"
+
+
+def test_safe_mode_voltage_floor_forces_the_chargers_on(unit, runtime_dirs):
+    """R-9: SOC_counted can read high while the battery drains. Under
+    `battery.warn_min_voltage` the chargers go on whatever SOC says, and come off
+    again only through the SOC hysteresis."""
+    unit.agents = []
+    set_safe_mode(runtime_dirs)
+    floor = unit.config.battery.warn_min_voltage
+
+    def at(**state):
+        write_state(runtime_dirs, **state)
+        for _ in range(2):
+            status = unit.cycle()
+        return status["safe_mode"]["chargers_on"]
+
+    assert at(SOC_counted=0.50) is False
+    assert at(SOC_counted=0.50, **{"battery/voltage": floor - 0.1}) is True, \
+        "SOC reads high, the voltage says otherwise"
+    assert at(SOC_counted=0.50, **{"battery/voltage": floor + 0.5}) is False, \
+        "floor cleared and SOC over charge_until_soc: released"
+
+    assert at(SOC_counted=0.20) is False, "inside the band, coming from off"
+    assert at(SOC_counted=0.20, **{"battery/voltage": floor - 0.1}) is True
+    assert at(SOC_counted=0.20, **{"battery/voltage": floor + 0.5}) is True, \
+        "floor cleared inside the band: held, like any other on"
+    assert at(SOC_counted=0.25, **{"battery/voltage": floor + 0.5}) is False, \
+        "released at charge_until_soc"
+
+
+def test_chargers_on_voltage_floor_is_pure():
+    from ecowhen_power_system.control import safe_mode
+    from ecowhen_power_system.control.config import SafeModeConfig
+
+    cfg = SafeModeConfig()          # 15 % / 25 %
+    assert safe_mode.chargers_on(False, 0.9, cfg, 24.9, 25.0) is True
+    assert safe_mode.chargers_on(False, 0.9, cfg, 25.0, 25.0) is False, "strictly below"
+    assert safe_mode.chargers_on(False, 0.5, cfg, None, 25.0) is False, \
+        "unknown voltage changes nothing"
+    assert safe_mode.chargers_on(True, 0.2, cfg, None, 25.0) is True
+    assert safe_mode.chargers_on(False, 0.5, cfg) is False, "no floor given"
 
 
 def test_the_safe_mode_file_fails_closed(tmp_path):

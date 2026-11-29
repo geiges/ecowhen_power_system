@@ -16,8 +16,11 @@ DBUS_INVALID = []
 
 
 @pytest.fixture
-def fast_wake(monkeypatch):
-    """Shrink the startup waits so the give-up path does not cost 15 s of sleeping."""
+def fast_wake(monkeypatch, runtime_dirs):
+    """Shrink the startup waits so the give-up path does not cost 15 s of sleeping.
+
+    Also points DATA_DIR at tmp_path: the wake now reads safe_mode.json, and a stray
+    one in the checkout must not decide these tests."""
     monkeypatch.setattr(VictronMultiplusII, "MEASUREMENT_WAKE_TIMEOUT", 0.05)
     monkeypatch.setattr(VictronMultiplusII, "MEASUREMENT_POLL_INTERVAL", 0.01)
 
@@ -256,3 +259,47 @@ def test_read_only_discovery_never_writes_the_bus(bus_values, fast_wake):
 
     assert bus_values[MULTIPLUS]["/Mode"] == MULTIPLUS_OFF     # never started
     assert bus_values[MULTIPLUS]["/Dc/0/Voltage"] == DBUS_INVALID
+
+
+def test_safe_mode_skips_the_wake_and_startup_still_succeeds(bus_values, fast_wake,
+                                                            runtime_dirs, capsys,
+                                                            monkeypatch):
+    """R-1: safe mode means the inverter stays off, and the wake bypasses the Gateway.
+
+    Without it the Multiplus is still discovered and its DC variables still enter the
+    poll map (the map is built from the class, not from what reads), so the
+    calibration guard passes. The poll then drops the two invalid readings and the
+    battery voltage is averaged over the MPPTs alone.
+    """
+    import json
+    from datetime import datetime
+
+    from ecowhen_power_system import battery_simulation, poll
+
+    runtime_dirs.SAFE_MODE_PATH.write_text(json.dumps(
+        {"active": True, "source": "test", "reason": "drill"}))
+    bus = WakingBus(_asleep_multiplus(bus_values))      # would wake if started
+
+    config, psystem = discovery.discover(bus, config_default)
+
+    assert bus_values[MULTIPLUS]["/Mode"] == MULTIPLUS_OFF     # never started
+    assert bus_values[MULTIPLUS]["/Dc/0/Voltage"] == DBUS_INVALID
+    assert "skipping the startup wake" in capsys.readouterr().out
+    assert config["components"]["multiplus"]["available"] is True
+    assert "multiplus/DC_0_voltage" in config["variables_to_log"]
+    assert config["actuators"]["multiplus_mode"]["available"] is True
+
+    monkeypatch.setattr(poll, "retrieve_aux_data", lambda c, debug=False: {})
+    t = datetime(2026, 7, 15, 12, 0)
+    state = poll.build_state(
+        bus, psystem, config, config_default,
+        simulator=battery_simulation.Battery_Simulation(config_default.battery,
+                                                        debug=False),
+        soc_tracker=poll.SocTracker(), state_averager=poll.Averager(config_default),
+        t_now=t, running_since=t)
+
+    assert "multiplus/DC_0_voltage" not in state
+    assert "multiplus/DC_0_current" not in state
+    estimates = [26.24 - 0.011 * 4.5 - 0.1, 26.24 - 0.015 * 4.5 - 0.1]
+    assert state["battery/voltage"] == pytest.approx(sum(estimates) / 2)
+    assert state["SOC_Kf"] is not None

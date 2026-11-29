@@ -22,8 +22,8 @@ Start order **① → ② and ③ → ④**. ② and ③ are independent; ④ ne
 
 1. **Exactly one process writes hardware** — the Gateway. The one exception is bounded and
    deliberate: `discovery.startup_sequence()` writes `/Mode` to wake the Multiplus so its DC
-   measurements exist, at startup only, restoring what it found. `--no-startup-sequence`
-   disables it. Nothing else in the Power System may write. Safe mode and the alert
+   measurements exist, at startup only, restoring what it found — and never while safe mode
+   is active. `--no-startup-sequence` disables it. Nothing else in the Power System may write. Safe mode and the alert
    engine hold this: safe mode acts through services and the Gateway, and the engine has
    no gateway handle at all.
 2. **The brain holds no hardware I/O and no magic numbers.** Control says
@@ -197,6 +197,7 @@ it down.** Only the safety agent runs — its direct commands and its inhibit st
 because those are the things that must not be switchable off — every planning agent is
 skipped, and `Coordinator.tick` returns the status without reconciling anything. Nothing is
 driven, so actuators are whatever the person at the box last POSTed to `/actuators/<name>`.
+The exception is safe mode, which reconciles and forces even in manual (see "Safe mode").
 
 It is deliberately **not** an inhibit. An inhibit releases every requester, which lets each
 service revert to its `default_on` — and that revert *is* a write, generally to off. Someone
@@ -382,7 +383,10 @@ tickets at some tick phases; at 120 s it is two tickets at every phase (the shor
 and the main one), which `tools/replay_alerts.py --sweep` shows. All times are the
 `state.json` timestamp, not the tick clock, and a state whose timestamp was already evaluated
 is skipped. A disabled rule closes its open ticket at once; at startup the newest active
-ticket per rule resumes and older or orphaned ones are closed.
+ticket per rule resumes and older or orphaned ones are closed. A header the rule cannot
+render (hand-edited, another schema) is printed and skipped — neither resumed nor closed —
+and if the engine cannot start at all Control runs without alerts: Control is where safety
+and safe mode live.
 
 **Files**, in `data/alerts/`, **written only by Control** (header `<id>.json` rewritten
 atomically on every evaluation, `<id>.jsonl` one snapshot appended per evaluation, `seq.json`,
@@ -391,7 +395,11 @@ once it is `cleared` — Control never touches a cleared ticket again, so that i
 writer. Ticket id `A<YYMMDD>-<n>`; `seq.json` plus a directory scan means deleting the last
 ticket never reuses a number Telegram has already shown. A snapshot is `state.json` verbatim
 plus a compact control block (control mode, safe mode, mode states, service targets/phases).
-~3 KB each, ~2.5 MB for a two-hour event, kept until deleted. `alerts/` is deliberately not
+~3 KB each, ~2.5 MB for a two-hour event, kept until deleted. **A condition that never
+ends is a ticket that never closes and keeps growing** — ~2.6 KB per 10 s, ~22 MB a day, no
+cap (decided at triage). An active ticket cannot be deleted (409); disabling the rule, or
+raising `max_deviation` above the spread, closes it. A persistent fault — a degrading
+connector — is exactly what this rule catches, so watch for it when away. `alerts/` is deliberately not
 in `files.py`'s allow-list: the 60 s file sync would re-download non-CSV files in full every
 time. The dashboard reads tickets over REST, as headers plus a decimated series. Alerts never
 write `control_log.jsonl`, which would push agent results out of the window `/control/agents`
@@ -438,7 +446,11 @@ switched on by hand is noticed, and an actuator that cannot answer reads `conver
 
 **Chargers**: on below `safe_mode.charge_below_soc` (0.15), off again at
 `charge_until_soc` (0.25), in between whatever they were. **Unknown or stale SOC means on** —
-charging is the recoverable direction. The latch is in memory and starts off, so a Control
+charging is the recoverable direction. **`battery/voltage` under `battery.warn_min_voltage`
+(25.0 V) also means on**, whatever SOC says — `SOC_counted` is path-dependent and can read
+high while the battery drains. The floor only switches on; it releases through the SOC
+thresholds (straight away if SOC reads ≥ 0.25, else at 0.25). Unknown voltage changes
+nothing. The latch is in memory and starts off, so a Control
 restart between the thresholds leaves them off until SOC drops below 0.15.
 
 **The Gateway refuses `on: true` with a 409** to every actuator but `mppt150_mode` and
@@ -448,6 +460,15 @@ stopped refuses every `on` at once, and Control applies the rest on its first ti
 (`GET /control/safe_mode` shows `control: down`, `applied: null`). The PUT does not switch
 anything off itself — an unreachable Tasmota would block it for seconds. A direct command from
 safety bypasses the coordinator, but those are all `on=False` today.
+
+**A Power System start skips the Multiplus wake** while safe mode is active
+(`discovery.startup_sequence` reads the flag and prints why): that write bypasses the
+Gateway, and safe mode means the inverter stays off. Startup still succeeds — the Multiplus
+is discovered, its actuator is available, its DC variables stay in the poll map and the
+calibration guard passes — but its `DC_0_voltage`/`DC_0_current` read invalid, so each poll
+drops them and `battery/voltage` is averaged over the two MPPTs alone until the inverter
+next runs (any mode that needs mains, after release) — the readings then return by
+themselves, no restart needed.
 
 **Release** clears the *user's* standing modes and bookings (`resets` kept) and writes the
 inactive flag *after*, so Control never sees "released" beside the old intent. The planning
@@ -609,7 +630,7 @@ would break the single-producer rule on that file.
 ## Working here
 
 ```bash
-uv run python -m pytest tests/     # 285 tests, green. Keep it that way.
+uv run python -m pytest tests/     # 306 tests, green. Keep it that way.
 uv run ecops-power-system --once   # single poll; --no-startup-sequence to never write the bus
 uv run ecops-control --dry-run     # run every agent, command nothing
 uv run ecops-logger --once
@@ -655,9 +676,6 @@ Revert = kill the `ecops` tmux session, restart the old `control_runner.py`.
   times, then sit in `failed` until someone calls `POST /control/modes/<name>/reset`.
 - **The startup sequence has only run against the fake bus.** The 5 s / 10 s waits are a guess;
   they are class attributes on `VictronMultiplusII`, tunable without touching logic.
-- **A Power System restart during safe mode wakes the Multiplus.** `discovery.startup_sequence()`
-  pulses `/Mode` (wake, then restore what it found) and bypasses the Gateway, so neither
-  Control's force nor the 409 can stop that brief wake. `--no-startup-sequence` avoids it.
 - **`ecops-control --dry-run` crashes.** `_dry_run` calls every agent as
   `run(projection, config)` (`control_main.py`), but the planners take
   `run(state, projection, config)`.

@@ -299,6 +299,14 @@ class Coordinator:
         # their states so auto resumes where it left off rather than from scratch.
         # `getattr` because this module duck-types config — see the file docstring.
         self._manual = bool(getattr(config, "manual", False))
+        # Before anything reconciles, so this tick's targets are already the forced
+        # ones. `force` zeroes a budget only when the value changes. Before the
+        # manual return too, or a release in manual leaves `forced` on display.
+        for name, service in self.services.items():
+            service.force((name in self._safe_keep_on) if self.safe else None)
+            service.force_reason = (f"safe mode: {self._safe_reason}"
+                                    if self.safe else None)
+
         # Safe mode outranks manual: "switch it all off" must happen even while
         # control is otherwise keeping its hands off.
         if self._manual and not self.safe:
@@ -320,13 +328,6 @@ class Coordinator:
         # pruning is housekeeping for the published calendar — and it has to run
         # after the user's plan is read in, or the file would show the past.
         self._prune(t_now)
-
-        # Before anything reconciles, so this tick's targets are already the forced
-        # ones. `force` zeroes a budget only when the value changes.
-        for name, service in self.services.items():
-            service.force((name in self._safe_keep_on) if self.safe else None)
-            service.force_reason = (f"safe mode: {self._safe_reason}"
-                                    if self.safe else None)
 
         # Must precede the service reconcile: a service converges toward whoever
         # requires it, so it has to learn that this tick, not next.

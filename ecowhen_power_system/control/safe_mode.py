@@ -34,15 +34,22 @@ def read(path):
     return f"{data.get('source') or 'unknown'}: {data.get('reason') or ''}"
 
 
-def chargers_on(prev: bool, soc, cfg) -> bool:
+def chargers_on(prev: bool, soc, cfg, voltage=None, min_voltage=None) -> bool:
     """The chargers' hysteresis while safe: on below `charge_below_soc`, off again
     at `charge_until_soc`, otherwise whatever they were.
 
     Unknown SOC means on. Charging is the recoverable direction — the MPPT's own
     algorithm and the BMS bound it — and a battery drained flat with the chargers
     forced off is not.
+
+    `voltage` below `min_voltage` (the battery's `warn_min_voltage`) also means on,
+    whatever the SOC says: `SOC_counted` is path-dependent and can read high while
+    the battery drains. It only switches on; it releases through the SOC thresholds
+    above. Unknown voltage changes nothing.
     """
     if soc is None or soc < cfg.charge_below_soc:
+        return True
+    if voltage is not None and min_voltage is not None and voltage < min_voltage:
         return True
     if soc >= cfg.charge_until_soc:
         return False

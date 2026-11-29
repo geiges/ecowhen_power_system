@@ -58,8 +58,24 @@ def knob(default, unit: str = "", help: str = "", editable: bool = True):
                  metadata={"unit": unit, "help": help, "editable": editable})
 
 
+def _number(value, name, positive=False):
+    """A real number (not a bool), >= 0 — or > 0 with `positive`."""
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or value < 0 or (positive and value == 0)):
+        raise ValueError(f"{name} must be a number {'>' if positive else '>='} 0, "
+                         f"not {value!r}")
+
+
 class _FromDict:
     """Build from a dict, ignoring keys the dataclass does not declare."""
+
+    def __post_init__(self):
+        # Every `bool` field is a real bool: YAML or JSON `"false"` is a truthy
+        # string, and `enabled: "false"` would read as switched off and run.
+        for f in dataclasses.fields(self):
+            if f.type is bool and not isinstance(getattr(self, f.name), bool):
+                raise ValueError(f"{type(self).__name__}.{f.name} must be true or "
+                                 f"false, not {getattr(self, f.name)!r}")
 
     @classmethod
     def from_dict(cls, d):
@@ -100,6 +116,7 @@ class BatteryConfig(_FromDict):
     warn_max_ac_load_w: float = 2200.0
 
     def __post_init__(self):
+        super().__post_init__()
         for lo, hi, label in (
             (self.min_voltage, self.warn_min_voltage, "min voltage"),
             (self.warn_max_voltage, self.max_voltage, "max voltage"),
@@ -174,6 +191,7 @@ class SafeModeConfig(_FromDict):
         0.25, "0–1", "...and forced off again once SOC reaches this.")
 
     def __post_init__(self):
+        super().__post_init__()
         if not 0 <= self.charge_below_soc < self.charge_until_soc <= 1:
             raise ValueError(
                 "safe_mode needs 0 <= charge_below_soc < charge_until_soc <= 1, not "
@@ -296,6 +314,11 @@ class NotifyConfig(_FromDict):
     # timeout per this many seconds rather than one per tick.
     retry_seconds: float = 60.0
 
+    def __post_init__(self):
+        super().__post_init__()
+        _number(self.timeout_seconds, "notify.timeout_seconds")
+        _number(self.retry_seconds, "notify.retry_seconds")
+
 
 @dataclass
 class _AlertRuleConfig(_FromDict):
@@ -307,15 +330,19 @@ class _AlertRuleConfig(_FromDict):
         120, "s", "How long it must stay clear before the ticket closes.")
 
     def __post_init__(self):
+        super().__post_init__()
         for name in ("raise_after_seconds", "clear_after_seconds"):
-            if getattr(self, name) < 0:
-                raise ValueError(f"{name} must be >= 0, not {getattr(self, name)!r}")
+            _number(getattr(self, name), name)
 
 
 @dataclass
 class MpptVoltageDeviationConfig(_AlertRuleConfig):
     max_deviation: float = knob(
         0.1, "V", "Largest spread between the two MPPTs' battery voltages that is normal.")
+
+    def __post_init__(self):
+        super().__post_init__()
+        _number(self.max_deviation, "max_deviation", positive=True)
 
 
 @dataclass

@@ -886,6 +886,46 @@ def test_alert_series_is_decimated_and_keeps_first_and_last(client, runtime_dirs
         assert r.status_code == 400
 
 
+def test_alert_series_falls_back_to_the_rules_values(client, runtime_dirs):
+    """R-8: `spread` is computed by the rule, so it lives in the snapshot's `values`,
+    not in `state`. A key in `state` still wins; the header default is unchanged."""
+    tid = _ticket(runtime_dirs, 1)
+    (runtime_dirs.ALERTS_DIR / f"{tid}.jsonl").write_text("".join(
+        json.dumps({"t": f"t{i}", "over": True,
+                    "values": {"spread": 0.2 + i, "v150": 26.0, "v100": 25.8,
+                               "mppt150/DC_0_voltage": -1},
+                    "state": {"mppt150/DC_0_voltage": 26.0}}) + "\n" for i in range(2)))
+
+    s = client.get(f"/control/alerts/{tid}?fields=spread,v150,v100,mppt150/DC_0_voltage",
+                   headers=AUTH).get_json()["series"]
+    assert s["spread"] == [0.2, 1.2] and s["v150"] == [26.0, 26.0]
+    assert s["v100"] == [25.8, 25.8]
+    assert s["mppt150/DC_0_voltage"] == [26.0, 26.0], "state wins over values"
+
+    default = client.get(f"/control/alerts/{tid}", headers=AUTH).get_json()["series"]
+    assert set(default) == {"t", "over", "mppt150/DC_0_voltage"}
+
+
+def test_alert_id_with_a_trailing_newline_is_refused(client, runtime_dirs):
+    """R-12: `$` matches before a final newline; fullmatch does not."""
+    from ecowhen_power_system.control.alerts import ticket_paths
+    tid = _ticket(runtime_dirs, 1)
+    assert client.get(f"/control/alerts/{tid}%0A", headers=AUTH).status_code == 404
+    with pytest.raises(ValueError):
+        ticket_paths(runtime_dirs.ALERTS_DIR, tid + "\n")
+
+
+def test_bad_alert_knobs_are_a_400_and_nothing_is_saved(client, runtime_dirs):
+    """R-5: these used to save with a 200 and switch alerts off in silence."""
+    from test_alerts import BAD_ALERT_KNOBS
+    assert client.put("/control/config", headers=AUTH, json={}).status_code == 200
+    saved = runtime_dirs.CONTROL_CONFIG_PATH.read_text()
+    for alerts, name in BAD_ALERT_KNOBS:
+        r = client.put("/control/config", headers=AUTH, json={"alerts": alerts})
+        assert r.status_code == 400 and name in r.get_json()["error"], alerts
+    assert runtime_dirs.CONTROL_CONFIG_PATH.read_text() == saved
+
+
 def test_alert_ack_is_idempotent_and_the_first_wins(client, runtime_dirs):
     tid = _ticket(runtime_dirs, 1)
     first = client.post(f"/control/alerts/{tid}/ack", json={"by": "dashboard"},
@@ -969,6 +1009,11 @@ def test_safe_mode_applied_and_converged_come_from_the_status_files(client, runt
     assert body["applied"] is True and body["chargers_on"] is True
     assert body["converged"] is True
 
+    services["multiplus_ac"]["target_on"] = True     # settled — on the wrong target
+    runtime_dirs.SERVICES_STATUS_PATH.write_text(json.dumps({"services": services}))
+    assert client.get("/control/safe_mode", headers=AUTH).get_json()["converged"] is False
+    services["multiplus_ac"]["target_on"] = False
+
     services["multiplus_ac"]["phase"] = "converging"        # e.g. unreadable
     runtime_dirs.SERVICES_STATUS_PATH.write_text(json.dumps({"services": services}))
     assert client.get("/control/safe_mode", headers=AUTH).get_json()["converged"] is False
@@ -976,6 +1021,21 @@ def test_safe_mode_applied_and_converged_come_from_the_status_files(client, runt
     status["safe_mode"]["active"] = False
     runtime_dirs.MODES_STATUS_PATH.write_text(json.dumps(status))
     assert client.get("/control/safe_mode", headers=AUTH).get_json()["applied"] is False
+
+
+def test_safe_mode_status_survives_status_files_that_are_not_objects(client, runtime_dirs):
+    """R-13: a `[]` in either status file is "no status", not a 500."""
+    client.put("/control/safe_mode", json={"active": True}, headers=AUTH)
+    runtime_dirs.MODES_STATUS_PATH.write_text("[]")
+    runtime_dirs.SERVICES_STATUS_PATH.write_text("[]")
+    r = client.get("/control/safe_mode", headers=AUTH)
+    assert r.status_code == 200 and r.get_json()["applied"] is None
+
+    runtime_dirs.MODES_STATUS_PATH.write_text(json.dumps(
+        {"safe_mode": {"active": True, "chargers_on": False}}))
+    runtime_dirs.SERVICES_STATUS_PATH.write_text(json.dumps({"services": {"x": []}}))
+    body = client.get("/control/safe_mode", headers=AUTH).get_json()
+    assert body["converged"] is False
 
 
 def test_safe_mode_refuses_on_but_allows_off_and_the_chargers(client, runtime_dirs):

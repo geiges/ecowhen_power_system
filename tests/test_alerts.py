@@ -111,6 +111,20 @@ def test_60s_under_clears_counted_from_the_first_under_reading(engine):
     assert h["ended_at"] == h["last_over_at"] == at(20).isoformat()
 
 
+def test_an_over_reading_during_the_clear_countdown_restarts_it(engine):
+    """R2: "stayed at or below for clear_after". One over in the countdown puts the
+    clock back to the next under reading, not to the first dip."""
+    cfg = alerts_cfg()
+    feed(engine, cfg, [(0, OVER), (5, OVER)]
+         + [(s, UNDER) for s in range(10, 61, 10)]       # 50 s under
+         + [(70, OVER)]
+         + [(s, UNDER) for s in range(80, 131, 10)])     # 50 s under again
+    assert headers(engine)[0]["status"] == "active"
+    feed(engine, cfg, [(140, UNDER)])                     # 60 s since 80
+    (h,) = headers(engine)
+    assert h["status"] == "cleared" and h["ended_at"] == at(70).isoformat()
+
+
 def test_a_recurrence_gets_a_new_id(engine):
     cfg = alerts_cfg()
     feed(engine, cfg, [(0, OVER), (5, OVER), (10, UNDER), (70, UNDER),
@@ -220,6 +234,32 @@ def run_episode(engine, cfg):
     engine.flush(at(70), cfg.notify)
 
 
+BAD_ALERT_KNOBS = [
+    ({"mppt_voltage_deviation": {"max_deviation": "abc"}}, "max_deviation"),
+    ({"mppt_voltage_deviation": {"max_deviation": -1}}, "max_deviation"),
+    ({"mppt_voltage_deviation": {"max_deviation": 0}}, "max_deviation"),
+    ({"mppt_voltage_deviation": {"clear_after_seconds": "x"}}, "clear_after_seconds"),
+    ({"mppt_voltage_deviation": {"enabled": "false"}}, "enabled"),
+    ({"notify": {"retry_seconds": "x"}}, "retry_seconds"),
+    ({"notify": {"timeout_seconds": -1}}, "timeout_seconds"),
+    ({"notify": {"enabled": "false"}}, "enabled"),
+]
+
+
+@pytest.mark.parametrize("alerts,name", BAD_ALERT_KNOBS)
+def test_bad_alert_knobs_are_refused_at_load(alerts, name):
+    """R-5: each of these was saved with a 200 and then disabled alerts silently."""
+    with pytest.raises(ValueError, match=name):
+        ControlConfig.from_dict({"alerts": alerts})
+
+
+def test_every_bool_knob_must_be_a_bool():
+    with pytest.raises(ValueError, match="enabled"):
+        ControlConfig.from_dict({"agents": {"system_safety": {"enabled": "false"}}})
+    assert ControlConfig.from_dict({"agents": {"system_safety": {
+        "enabled": False, "confirmed_disable": True}}}).agents.system_safety.enabled is False
+
+
 def test_raised_and_cleared_are_each_sent_once_with_an_id(engine, post):
     cfg = alerts_cfg()
     run_episode(engine, cfg)
@@ -316,5 +356,45 @@ def test_an_alert_engine_error_does_not_break_the_cycle(unit, runtime_dirs):
         raise RuntimeError("alert bug")
 
     unit.alerts.evaluate = unit.alerts.flush = boom
+    write_state(runtime_dirs)
+    assert "modes" in unit.cycle()
+
+
+def test_a_malformed_header_is_skipped_and_the_engine_starts(runtime_dirs, post, capsys):
+    """R-4: an active header without `values` (hand-edited, a future schema) used to
+    raise in the rule's message, and the engine — and with it Control — never
+    started. Now it is skipped: neither resumed nor closed, and the next run opens a
+    fresh ticket."""
+    d = runtime_dirs.ALERTS_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    for n, started in ((1, "2026-11-28T09:00:00+01:00"), (2, "2026-11-28T10:00:00+01:00")):
+        (d / f"A261128-{n}.json").write_text(json.dumps(
+            {"id": f"A261128-{n}", "rule": "mppt_voltage_deviation", "status": "active",
+             "started_at": started, "raised_at": started, "snapshot_count": 0}))
+
+    engine = AlertEngine(RULES, d, post=post)
+    out = capsys.readouterr().out
+    assert "skipping unreadable ticket A261128-2" in out    # would have been resumed
+    assert "skipping unreadable ticket A261128-1" in out    # would have been closed
+    assert engine._episodes["mppt_voltage_deviation"].ticket is None
+
+    feed(engine, alerts_cfg(), [(0, OVER), (5, OVER)])
+    assert [h["status"] for h in headers(engine)] == ["active"] * 3
+    assert read_header(d, "A261128-3")["raised_at"] == at(5).isoformat()
+
+
+def test_control_starts_when_the_alert_engine_cannot(runtime_dirs, monkeypatch, capsys):
+    """R-4: safety and safe mode run in Control; an alert engine that cannot start
+    (a directory it cannot create, a bug) must not take them down with it."""
+    from test_control import FakeGateway, write_state
+    from ecowhen_power_system import control_main
+
+    def boom(*a, **kw):
+        raise PermissionError("data/alerts not writable")
+
+    monkeypatch.setattr(control_main, "AlertEngine", boom)
+    unit = control_main.ControlUnit(ControlConfig(), gateway=FakeGateway())
+    unit.forecast_provider = SimpleNamespace(get=lambda: None)
+    assert "alerts are OFF" in capsys.readouterr().out
     write_state(runtime_dirs)
     assert "modes" in unit.cycle()

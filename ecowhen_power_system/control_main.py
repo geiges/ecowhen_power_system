@@ -45,6 +45,14 @@ from .control.projection import (BatteryProjector, SystemProjection,
 from .control.state import StateUnavailableError, read_current_state
 
 
+class _NoAlerts:
+    """The stand-in when `AlertEngine` cannot start."""
+    def evaluate(self, *args, **kwargs):
+        pass
+
+    flush = evaluate
+
+
 class ControlUnit:
     """One process's worth of state: the coordinator, the agents, the clocks."""
 
@@ -70,8 +78,14 @@ class ControlUnit:
         ]
         self.forecast_provider = SolarForecastProvider(config.forecast)
         self.log = DecisionLog(paths.DECISION_LOG_PATH, config.log_max_entries)
-        # Watches, never actuates: it gets no gateway handle.
-        self.alerts = AlertEngine(alert_rules.RULES, paths.ALERTS_DIR)
+        # Watches, never actuates: it gets no gateway handle. And never stops Control
+        # from starting — safety and safe mode run here, alerts are a bystander.
+        try:
+            self.alerts = AlertEngine(alert_rules.RULES, paths.ALERTS_DIR)
+        except Exception as exc:
+            print(f"[control] alert engine failed to start ({exc}) — alerts are OFF "
+                  f"until Control restarts")
+            self.alerts = _NoAlerts()
 
         self._last_planning = None
         self._last_run = {}          # agent name -> when it last ran
@@ -140,7 +154,7 @@ class ControlUnit:
 
         self.coordinator.set_agent_requests(requests)
         self.coordinator.set_agent_blocks(blocks)
-        self._apply_safe_mode(state.soc)
+        self._apply_safe_mode(state.soc, state.battery_voltage)
         status = self.coordinator.tick(cfg, t_now)
 
         self.log.append(build_cycle_entry(state, projection, status))
@@ -168,15 +182,17 @@ class ControlUnit:
         except Exception as exc:
             print(f"[control] alert notification failed: {exc}")
 
-    def _apply_safe_mode(self, soc) -> None:
+    def _apply_safe_mode(self, soc, voltage=None) -> None:
         """Read the flag the Gateway owns and hand the coordinator its override.
 
         Every tick, right before it: the file is the truth, so a restart applies it
-        on the first tick. `soc` None (no usable state) keeps the chargers on.
+        on the first tick. `soc` None (no usable state) keeps the chargers on;
+        `voltage` under `battery.warn_min_voltage` switches them on too.
         """
         reason = safe_mode.read(paths.SAFE_MODE_PATH)
-        self._charging = (safe_mode.chargers_on(self._charging, soc, self.config.safe_mode)
-                          if reason else False)
+        self._charging = (safe_mode.chargers_on(
+            self._charging, soc, self.config.safe_mode,
+            voltage, self.config.battery.warn_min_voltage) if reason else False)
         self.coordinator.set_safe_mode(
             reason, actuation.SAFE_MODE_CHARGERS if (reason and self._charging) else ())
 

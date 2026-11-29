@@ -18,6 +18,9 @@ from datetime import datetime
 
 import yaml
 
+from . import paths
+from .control import safe_mode
+
 TASMOTA_ON = 1     # Tasmota `Power 1` / `Power 0` — a protocol constant, not config.
 TASMOTA_OFF = 0
 
@@ -229,7 +232,17 @@ def startup_sequence(bus, psystem) -> None:
     writer" rule. It is deliberate and bounded: it happens at startup, before the
     Gateway exists and before Control can command anything, and it restores the mode
     it found. Nothing else in this process may write.
+
+    Skipped entirely while safe mode is active: safe mode means the inverter stays
+    off, and this write bypasses the Gateway's refusal. The cost is the Multiplus
+    DC readings staying invalid until something runs it — the poll drops them and
+    the battery voltage is averaged over the MPPTs alone.
     """
+    reason = safe_mode.read(paths.SAFE_MODE_PATH)
+    if reason is not None:
+        print(f"[discovery] safe mode active ({reason}) — skipping the startup wake; "
+              f"devices with dead measurement hardware report without it")
+        return
     for component in psystem.values():
         wake = getattr(component, "ensure_measurements_available", None)
         if wake is not None:

@@ -318,19 +318,22 @@ def put_control_mode():
     return jsonify({"control_mode": updated.control_mode})
 
 
+def _dict(x) -> dict:
+    return x if isinstance(x, dict) else {}
+
+
 def _safe_mode_body() -> dict:
-    flag = _read_json(paths.SAFE_MODE_PATH, {})
-    flag = flag if isinstance(flag, dict) else {}
+    flag = _dict(_read_json(paths.SAFE_MODE_PATH, {}))
     active = safe_mode.read(paths.SAFE_MODE_PATH) is not None
-    status = _read_json(paths.MODES_STATUS_PATH, {}).get("safe_mode")
-    services = _read_json(paths.SERVICES_STATUS_PATH, {}).get("services")
+    status = _dict(_read_json(paths.MODES_STATUS_PATH, {})).get("safe_mode")
+    services = _dict(_read_json(paths.SERVICES_STATUS_PATH, {})).get("services")
     applied = chargers = converged = None
     if isinstance(status, dict):
         applied = status.get("active") == active
         chargers = status.get("chargers_on")
     if active and isinstance(status, dict) and isinstance(services, dict):
         converged = all(
-            s.get("phase") in ("idle", "satisfied")
+            isinstance(s, dict) and s.get("phase") in ("idle", "satisfied")
             and s.get("target_on") == (bool(chargers) if n in SAFE_MODE_CHARGERS else False)
             for n, s in services.items())
     return {

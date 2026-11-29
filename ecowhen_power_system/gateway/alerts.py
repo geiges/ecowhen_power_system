@@ -45,7 +45,7 @@ def _headers():
         return []
     out = []
     for p in d.glob("A*.json"):
-        header = read_header(d, p.stem) if ID_RE.match(p.stem) else None
+        header = read_header(d, p.stem) if ID_RE.fullmatch(p.stem) else None
         if header:
             out.append(header)
     return sorted(out, key=lambda h: h.get("started_at") or "", reverse=True)
@@ -57,7 +57,7 @@ def _unknown(ticket_id):
 
 def _header_or_none(ticket_id):
     # The regex first: nothing below may see an id that has not passed it.
-    return read_header(paths.ALERTS_DIR, ticket_id) if ID_RE.match(ticket_id) else None
+    return read_header(paths.ALERTS_DIR, ticket_id) if ID_RE.fullmatch(ticket_id) else None
 
 
 @alerts_bp.get("")
@@ -112,8 +112,10 @@ def get_alert(ticket_id: str):
         series["t"].append(snap.get("t"))
         series["over"].append(snap.get("over"))
         state = snap.get("state") or {}
+        values = snap.get("values") or {}
         for k in fields:
-            v = state.get(k)
+            # A raw state.json key, or else one the rule computed (`spread`).
+            v = state[k] if k in state else values.get(k)
             series[k].append(v if isinstance(v, (int, float)) else None)
     return jsonify({"ticket": _with_ack(header, _acks()), "series": series,
                     "total": header.get("snapshot_count", total),

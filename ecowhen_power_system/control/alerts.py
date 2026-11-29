@@ -64,7 +64,7 @@ class Finding:
 def ticket_paths(alerts_dir, ticket_id: str) -> tuple:
     """`(<id>.json, <id>.jsonl)`. Refuses anything that is not a ticket id, so an id
     from a URL can never name a path outside `alerts_dir`."""
-    if not ID_RE.match(ticket_id):
+    if not ID_RE.fullmatch(ticket_id):
         raise ValueError(f"not a ticket id: {ticket_id!r}")
     d = Path(alerts_dir)
     return d / f"{ticket_id}.json", d / f"{ticket_id}.jsonl"
@@ -90,7 +90,10 @@ def _parse(s):
 
 @dataclass
 class _Episode:
-    """One rule's hold state. `ticket` is the open header, or None."""
+    """One rule's hold state. `ticket` is the open header, or None.
+
+    `last_over` is only the raise's: once a ticket is open, `last_over_at` in the
+    header is the one clock, which is why a resumed ticket needs nothing else."""
     ticket: dict = None
     first_over: datetime = None
     last_over: datetime = None
@@ -119,7 +122,7 @@ class AlertEngine:
     def _headers(self) -> list:
         headers = []
         for p in self.dir.glob("A*.json"):
-            h = read_header(self.dir, p.stem) if ID_RE.match(p.stem) else None
+            h = read_header(self.dir, p.stem) if ID_RE.fullmatch(p.stem) else None
             if h is not None:
                 headers.append(h)
         return headers
@@ -127,17 +130,25 @@ class AlertEngine:
     def _startup(self) -> None:
         headers = self._headers()
 
-        # Resume the newest active ticket per rule; clear the rest at once.
+        # Resume the newest active ticket per rule; clear the rest at once. A header
+        # that cannot be handled is skipped, never fatal: Control must start.
         active = sorted((h for h in headers if h.get("status") == "active"),
-                        key=lambda h: h.get("started_at") or "", reverse=True)
+                        key=lambda h: str(h.get("started_at") or ""), reverse=True)
         for h in active:
-            ep = self._episodes.get(h.get("rule"))
-            if ep is not None and ep.ticket is None:
-                ep.ticket = h
-                ep.last_over = _parse(h.get("last_over_at"))
-                continue
-            why = "superseded by a newer ticket" if ep is not None else "rule no longer exists"
-            self._close(h, _parse(h.get("updated_at")), why)
+            try:
+                ep = self._episodes.get(h.get("rule"))
+                if ep is not None and ep.ticket is None:
+                    # Render once now, so a header the rule cannot read fails here
+                    # instead of on every evaluation from now on.
+                    rule = self.rules[h["rule"]]
+                    rule.message("active", h, getattr(self._cfg, rule.name))
+                    ep.ticket = h
+                    continue
+                why = ("superseded by a newer ticket" if ep is not None
+                       else "rule no longer exists")
+                self._close(h, _parse(h.get("updated_at")), why)
+            except Exception as exc:
+                print(f"[alerts] skipping unreadable ticket {h['id']}: {exc!r}")
 
         # The outbox: every header's raised, and cleared if cleared, minus what the
         # masterbot already accepted. notified.json is pruned to existing tickets.
@@ -153,9 +164,9 @@ class AlertEngine:
 
         pending = []
         for h in headers:
-            pending.append((h.get("raised_at") or "", f"{h['id']}:raised"))
+            pending.append((str(h.get("raised_at") or ""), f"{h['id']}:raised"))
             if h.get("status") == "cleared":
-                pending.append((h.get("cleared_at") or "", f"{h['id']}:cleared"))
+                pending.append((str(h.get("cleared_at") or ""), f"{h['id']}:cleared"))
         self._outbox = [k for _, k in sorted(pending) if k not in self._notified]
 
     # --- evaluation -----------------------------------------------------------
@@ -206,7 +217,7 @@ class AlertEngine:
         h["values"] = finding.values
         h["updated_at"] = _iso(t)
         if finding.over:
-            ep.last_over, ep.first_under = t, None
+            ep.first_under = None
             h["last_over_at"] = _iso(t)
         else:
             ep.first_under = ep.first_under or t
@@ -265,7 +276,7 @@ class AlertEngine:
             n = 0
         # A lost seq.json must not reuse a number either.
         for p in self.dir.glob(f"A{day}-*.json"):
-            if ID_RE.match(p.stem):
+            if ID_RE.fullmatch(p.stem):
                 n = max(n, int(p.stem.split("-")[1]))
         n += 1
         Coordinator._write(seq_path, {"day": day, "n": n})
