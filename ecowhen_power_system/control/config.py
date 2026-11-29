@@ -189,9 +189,13 @@ class SafeModeConfig(_FromDict):
         0.15, "0–1", "In safe mode the chargers are forced on below this SOC.")
     charge_until_soc: float = knob(
         0.25, "0–1", "...and forced off again once SOC reaches this.")
+    charge_until_voltage: float = knob(
+        26.0, "V", "Once on, the chargers stay on until the battery voltage reaches "
+        "this, whatever SOC says. Must be above battery.warn_min_voltage.")
 
     def __post_init__(self):
         super().__post_init__()
+        _number(self.charge_until_voltage, "safe_mode.charge_until_voltage")
         if not 0 <= self.charge_below_soc < self.charge_until_soc <= 1:
             raise ValueError(
                 "safe_mode needs 0 <= charge_below_soc < charge_until_soc <= 1, not "
@@ -409,6 +413,13 @@ class ControlConfig:
             raise ValueError(
                 f"control_mode must be 'auto' or 'manual', not {self.control_mode!r}"
             )
+        # Here, not on SafeModeConfig: the bound is the battery's. At or under the
+        # floor the release voltage would sit inside the band it is meant to hold.
+        if not self.safe_mode.charge_until_voltage > self.battery.warn_min_voltage:
+            raise ValueError(
+                "safe_mode.charge_until_voltage must be above battery.warn_min_voltage, "
+                f"not {self.safe_mode.charge_until_voltage!r} <= "
+                f"{self.battery.warn_min_voltage!r}")
 
     @property
     def manual(self) -> bool:

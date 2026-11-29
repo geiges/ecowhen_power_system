@@ -131,7 +131,8 @@ class AlertEngine:
         headers = self._headers()
 
         # Resume the newest active ticket per rule; clear the rest at once. A header
-        # that cannot be handled is skipped, never fatal: Control must start.
+        # the rule cannot render is closed with a fallback message, never fatal:
+        # Control must start, and left active it could never be deleted.
         active = sorted((h for h in headers if h.get("status") == "active"),
                         key=lambda h: str(h.get("started_at") or ""), reverse=True)
         for h in active:
@@ -148,7 +149,11 @@ class AlertEngine:
                        else "rule no longer exists")
                 self._close(h, _parse(h.get("updated_at")), why)
             except Exception as exc:
-                print(f"[alerts] skipping unreadable ticket {h['id']}: {exc!r}")
+                print(f"[alerts] closing unreadable ticket {h['id']}: {exc!r}")
+                try:
+                    self._close(h, None, f"unreadable: {exc!r}")
+                except Exception as exc2:
+                    print(f"[alerts] skipping unreadable ticket {h['id']}: {exc2!r}")
 
         # The outbox: every header's raised, and cleared if cleared, minus what the
         # masterbot already accepted. notified.json is pruned to existing tickets.
@@ -256,9 +261,11 @@ class AlertEngine:
         h["cleared_at"] = _iso(t) if t else h.get("updated_at")
         h["ended_at"] = h.get("last_over_at")
         rule = self.rules.get(h.get("rule"))
-        cfg = getattr(self._cfg, rule.name) if rule else None
-        msg = (rule.message("cleared", h, cfg) if rule else
-               {"title": f"CLEARED {h['id']}", "text": f"CLEARED {h['id']} {h.get('title', '')}"})
+        try:
+            msg = rule.message("cleared", h, getattr(self._cfg, rule.name))
+        except Exception:       # no rule, or a header it cannot render
+            msg = {"title": f"CLEARED {h['id']}",
+                   "text": f"CLEARED {h['id']} {h.get('title', '')}"}
         msg["text"] = f"{msg['text']}\n({why})"
         h["message"] = msg
         self._write_header(h)
@@ -311,8 +318,16 @@ class AlertEngine:
                 self._outbox.pop(0)     # deleted before it went out: drop it
                 continue
             try:
+                text = self._text(h, event)
+            except Exception as exc:
+                # Not a failed send: retrying cannot help, and it would block
+                # every later message behind it.
+                print(f"[alerts] cannot render {key}, not sending it: {exc!r}")
+                self._outbox.pop(0)
+                continue
+            try:
                 r = self._post(f"{notify_cfg.masterbot_url.rstrip('/')}/message",
-                               json={"message": self._text(h, event),
+                               json={"message": text,
                                      "to": notify_cfg.to, "id": key},
                                timeout=notify_cfg.timeout_seconds)
                 ok = 200 <= r.status_code < 300

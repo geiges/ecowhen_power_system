@@ -44,12 +44,19 @@ def chargers_on(prev: bool, soc, cfg, voltage=None, min_voltage=None) -> bool:
 
     `voltage` below `min_voltage` (the battery's `warn_min_voltage`) also means on,
     whatever the SOC says: `SOC_counted` is path-dependent and can read high while
-    the battery drains. It only switches on; it releases through the SOC thresholds
-    above. Unknown voltage changes nothing.
+    the battery drains. It only switches on.
+
+    Once on, the chargers stay on until `voltage` reaches `cfg.charge_until_voltage`;
+    only then do the SOC thresholds release them. Without that the floor has no
+    hysteresis of its own: under PV the terminal voltage jumps over the floor the
+    moment the chargers start, and with SOC reading high they toggle every tick.
+    Unknown voltage changes nothing.
     """
     if soc is None or soc < cfg.charge_below_soc:
         return True
     if voltage is not None and min_voltage is not None and voltage < min_voltage:
+        return True
+    if prev and voltage is not None and voltage < cfg.charge_until_voltage:
         return True
     if soc >= cfg.charge_until_soc:
         return False

@@ -360,11 +360,15 @@ def test_an_alert_engine_error_does_not_break_the_cycle(unit, runtime_dirs):
     assert "modes" in unit.cycle()
 
 
-def test_a_malformed_header_is_skipped_and_the_engine_starts(runtime_dirs, post, capsys):
+def test_a_malformed_header_is_closed_and_the_engine_starts(runtime_dirs, post, capsys):
     """R-4: an active header without `values` (hand-edited, a future schema) used to
     raise in the rule's message, and the engine — and with it Control — never
-    started. Now it is skipped: neither resumed nor closed, and the next run opens a
-    fresh ticket."""
+    started.
+
+    R-19: skipping it was not enough — it stayed `active` (the Gateway refuses to
+    delete it) and its raised message, which cannot be rendered, sat at the head of
+    the outbox and blocked every later one. Now it is closed with a fallback message
+    naming why, so it is deletable, and `flush` skips what it cannot render."""
     d = runtime_dirs.ALERTS_DIR
     d.mkdir(parents=True, exist_ok=True)
     for n, started in ((1, "2026-11-28T09:00:00+01:00"), (2, "2026-11-28T10:00:00+01:00")):
@@ -374,13 +378,38 @@ def test_a_malformed_header_is_skipped_and_the_engine_starts(runtime_dirs, post,
 
     engine = AlertEngine(RULES, d, post=post)
     out = capsys.readouterr().out
-    assert "skipping unreadable ticket A261128-2" in out    # would have been resumed
-    assert "skipping unreadable ticket A261128-1" in out    # would have been closed
+    assert "closing unreadable ticket A261128-2" in out    # would have been resumed
     assert engine._episodes["mppt_voltage_deviation"].ticket is None
+    for n in (1, 2):
+        h = read_header(d, f"A261128-{n}")
+        assert h["status"] == "cleared", "cleared, so the Gateway lets it be deleted"
+        assert f"CLEARED A261128-{n}" in h["message"]["text"]
 
     feed(engine, alerts_cfg(), [(0, OVER), (5, OVER)])
-    assert [h["status"] for h in headers(engine)] == ["active"] * 3
+    assert [h["status"] for h in headers(engine)] == ["cleared", "cleared", "active"]
     assert read_header(d, "A261128-3")["raised_at"] == at(5).isoformat()
+
+    engine.flush(at(6), alerts_cfg().notify)
+    sent = [c["id"] for c in post.calls]
+    assert "A261128-3:raised" in sent, "the new ticket is not blocked"
+    assert {"A261128-1:cleared", "A261128-2:cleared"} <= set(sent)
+    assert engine._outbox == []
+    assert capsys.readouterr().out.count("cannot render A261128-1:raised") == 1
+    engine.flush(at(200), alerts_cfg().notify)
+    assert "cannot render" not in capsys.readouterr().out, "printed once"
+
+
+def test_the_gateway_deletes_a_header_control_could_not_render(runtime_dirs, post):
+    """R-19, end to end: the closed header is a normal cleared ticket to the Gateway."""
+    from ecowhen_power_system.gateway import alerts as gw_alerts
+
+    d = runtime_dirs.ALERTS_DIR
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "A261128-1.json").write_text(json.dumps(
+        {"id": "A261128-1", "rule": "mppt_voltage_deviation", "status": "active",
+         "started_at": "2026-11-28T09:00:00+01:00", "snapshot_count": 0}))
+    AlertEngine(RULES, d, post=post)
+    assert gw_alerts._header_or_none("A261128-1")["status"] == "cleared"
 
 
 def test_control_starts_when_the_alert_engine_cannot(runtime_dirs, monkeypatch, capsys):

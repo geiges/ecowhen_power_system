@@ -1569,6 +1569,7 @@ def test_safe_mode_voltage_floor_forces_the_chargers_on(unit, runtime_dirs):
     unit.agents = []
     set_safe_mode(runtime_dirs)
     floor = unit.config.battery.warn_min_voltage
+    until = unit.config.safe_mode.charge_until_voltage
 
     def at(**state):
         write_state(runtime_dirs, **state)
@@ -1579,15 +1580,19 @@ def test_safe_mode_voltage_floor_forces_the_chargers_on(unit, runtime_dirs):
     assert at(SOC_counted=0.50) is False
     assert at(SOC_counted=0.50, **{"battery/voltage": floor - 0.1}) is True, \
         "SOC reads high, the voltage says otherwise"
-    assert at(SOC_counted=0.50, **{"battery/voltage": floor + 0.5}) is False, \
-        "floor cleared and SOC over charge_until_soc: released"
+    assert at(SOC_counted=0.50, **{"battery/voltage": floor + 0.5}) is True, \
+        "floor cleared, but under charge_until_voltage: held"
+    assert at(SOC_counted=0.50, **{"battery/voltage": until}) is False, \
+        "charge_until_voltage reached and SOC over charge_until_soc: released"
 
     assert at(SOC_counted=0.20) is False, "inside the band, coming from off"
     assert at(SOC_counted=0.20, **{"battery/voltage": floor - 0.1}) is True
     assert at(SOC_counted=0.20, **{"battery/voltage": floor + 0.5}) is True, \
         "floor cleared inside the band: held, like any other on"
-    assert at(SOC_counted=0.25, **{"battery/voltage": floor + 0.5}) is False, \
-        "released at charge_until_soc"
+    assert at(SOC_counted=0.25, **{"battery/voltage": floor + 0.5}) is True, \
+        "charge_until_soc reached, voltage still under charge_until_voltage: held"
+    assert at(SOC_counted=0.25, **{"battery/voltage": until}) is False, \
+        "released at charge_until_soc once the voltage is there too"
 
 
 def test_chargers_on_voltage_floor_is_pure():
@@ -1601,6 +1606,25 @@ def test_chargers_on_voltage_floor_is_pure():
         "unknown voltage changes nothing"
     assert safe_mode.chargers_on(True, 0.2, cfg, None, 25.0) is True
     assert safe_mode.chargers_on(False, 0.5, cfg) is False, "no floor given"
+
+
+def test_chargers_on_voltage_floor_latches_until_charge_until_voltage():
+    """R-20: under PV the terminal voltage jumps over the floor the moment the
+    chargers start. With SOC reading high, a floor without its own release voltage
+    toggled them every tick. Rest 24.9 V, then charging 25.6 → 25.9 → 26.0 V."""
+    from ecowhen_power_system.control import safe_mode
+    from ecowhen_power_system.control.config import SafeModeConfig
+
+    cfg = SafeModeConfig()          # 15 % / 25 %, released at 26.0 V
+    on, seen = False, []
+    for v in (24.9, 25.6, 25.9, 26.0, 26.2):
+        on = safe_mode.chargers_on(on, 0.30, cfg, v, 25.0)
+        seen.append(on)
+    assert seen == [True, True, True, False, False]
+    assert safe_mode.chargers_on(True, 0.30, cfg, None, 25.0) is False, \
+        "unknown voltage: SOC alone decides, as before"
+    assert safe_mode.chargers_on(False, 0.30, cfg, 25.6, 25.0) is False, \
+        "the latch only holds an on, it never switches on"
 
 
 def test_the_safe_mode_file_fails_closed(tmp_path):
@@ -1651,6 +1675,14 @@ def test_safe_mode_knobs_are_validated():
     with pytest.raises(ValueError, match="safe_mode"):
         ControlConfig.from_dict({"safe_mode": {"charge_below_soc": 0.3,
                                                "charge_until_soc": 0.2}})
+    assert ControlConfig().safe_mode.charge_until_voltage == 26.0
+    with pytest.raises(ValueError, match="charge_until_voltage.*warn_min_voltage"):
+        ControlConfig.from_dict({"safe_mode": {"charge_until_voltage": 25.0}})
+    with pytest.raises(ValueError, match="charge_until_voltage.*warn_min_voltage"):
+        ControlConfig.from_dict({"safe_mode": {"charge_until_voltage": 25.5},
+                                 "battery": {"warn_min_voltage": 25.6}})
+    with pytest.raises(ValueError, match="charge_until_voltage"):
+        ControlConfig.from_dict({"safe_mode": {"charge_until_voltage": "26"}})
 
 
 def test_the_alert_engine_still_evaluates_and_snapshots_in_safe_mode(unit, runtime_dirs):

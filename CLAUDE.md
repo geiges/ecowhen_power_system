@@ -383,10 +383,11 @@ tickets at some tick phases; at 120 s it is two tickets at every phase (the shor
 and the main one), which `tools/replay_alerts.py --sweep` shows. All times are the
 `state.json` timestamp, not the tick clock, and a state whose timestamp was already evaluated
 is skipped. A disabled rule closes its open ticket at once; at startup the newest active
-ticket per rule resumes and older or orphaned ones are closed. A header the rule cannot
-render (hand-edited, another schema) is printed and skipped — neither resumed nor closed —
-and if the engine cannot start at all Control runs without alerts: Control is where safety
-and safe mode live.
+ticket per rule resumes and older or orphaned ones are closed. An active header the rule
+cannot render (hand-edited, another schema) is printed and **closed** with a fallback
+`CLEARED <id>` message naming why — left active it could never be deleted — and if the
+engine cannot start at all Control runs without alerts: Control is where safety and safe
+mode live.
 
 **Files**, in `data/alerts/`, **written only by Control** (header `<id>.json` rewritten
 atomically on every evaluation, `<id>.jsonl` one snapshot appended per evaluation, `seq.json`,
@@ -414,7 +415,9 @@ having seen it.
 `{"message", "to", "id": "<ticket>:<raised|cleared>"}`. Delivery is at-least-once: an
 in-memory outbox rebuilt at startup from the headers minus `notified.json`, at most five sends
 per cycle, a failure backs off `retry_seconds` and stops the flush, and the masterbot drops a
-repeated `id`. The flush also runs on the stale-state path. The raised text is rendered at
+repeated `id`. A message that cannot be *rendered* is not a failed send — retrying cannot
+help, and it would block every later one — so the flush prints it once, drops it from the
+outbox and goes on. The flush also runs on the stale-state path. The raised text is rendered at
 send time from the header, so a delayed send shows the *latest* values, not those at the raise.
 
 **A rule** is a class in `control/alert_rules.py` with `name` (== its `AlertsConfig` field ==
@@ -448,9 +451,14 @@ switched on by hand is noticed, and an actuator that cannot answer reads `conver
 `charge_until_soc` (0.25), in between whatever they were. **Unknown or stale SOC means on** —
 charging is the recoverable direction. **`battery/voltage` under `battery.warn_min_voltage`
 (25.0 V) also means on**, whatever SOC says — `SOC_counted` is path-dependent and can read
-high while the battery drains. The floor only switches on; it releases through the SOC
-thresholds (straight away if SOC reads ≥ 0.25, else at 0.25). Unknown voltage changes
-nothing. The latch is in memory and starts off, so a Control
+high while the battery drains. The floor only switches on. **Once on, the chargers stay on
+until `battery/voltage` reaches `safe_mode.charge_until_voltage` (26.0 V)**; only then do the
+SOC thresholds release them. That band is the floor's own hysteresis: under PV the terminal
+voltage jumps over 25.0 V the moment the chargers start, and with SOC reading ≥ 0.25 they
+used to toggle every tick — two `/Mode` writes each time, MPPTs that never settle, and a
+battery still heading for the BMS cut-off. `charge_until_voltage` must be above
+`warn_min_voltage` (400 at load otherwise, naming both). Unknown voltage changes nothing:
+SOC alone decides. The latch is in memory and starts off, so a Control
 restart between the thresholds leaves them off until SOC drops below 0.15.
 
 **The Gateway refuses `on: true` with a 409** to every actuator but `mppt150_mode` and
@@ -630,7 +638,7 @@ would break the single-producer rule on that file.
 ## Working here
 
 ```bash
-uv run python -m pytest tests/     # 306 tests, green. Keep it that way.
+uv run python -m pytest tests/     # 308 tests, green. Keep it that way.
 uv run ecops-power-system --once   # single poll; --no-startup-sequence to never write the bus
 uv run ecops-control --dry-run     # run every agent, command nothing
 uv run ecops-logger --once
