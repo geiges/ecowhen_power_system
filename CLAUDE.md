@@ -689,6 +689,9 @@ Revert = kill the `ecops` tmux session, restart the old `control_runner.py`.
   `run(state, projection, config)`.
 - **`reload_config` does not refresh `mppt_charger_default_on`**: it updates the Multiplus and
   fan services only, so that knob needs a Control restart.
+- **Activating a mode or booking during safe mode returns 200 and does nothing.** At
+  release it is wiped without a word, and the dashboard gives no hint. Return a `note`, or
+  refuse with 409 (alert-system review R-16, deferred 2026-11-29).
 - **There is no process supervision.** `start.sh` opens four tmux windows and holds a crashed
   pane open so the traceback is readable — nothing restarts. Start ordering is a `sleep 3`,
   which is politeness rather than a dependency: the Gateway and Control both recover on their
