@@ -13,6 +13,7 @@ import io
 import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from itertools import pairwise
 
 import requests
 
@@ -20,9 +21,13 @@ from .config import TZ, now
 
 _FORECAST_TIME_FMT = "%Y-%m-%d %H:%M:%S"
 
+# Each CSV row is the mean W over the step starting at its time: 15 min in
+# forecast_solar_yield_15min_*.csv, 1 h in the old files. SolarForecast.step tells which.
+STEP = timedelta(minutes=15)
+
 
 @dataclass
-class HourlyEntry:
+class ForecastEntry:
     time: datetime
     mppt150_w: float
     mppt100_w: float
@@ -36,18 +41,22 @@ class HourlyEntry:
 @dataclass
 class SolarForecast:
     fetched_at: datetime
-    entries: list          # list[HourlyEntry], sorted by time
+    entries: list          # list[ForecastEntry], sorted by time
+
+    @property
+    def step(self) -> timedelta:
+        """Spacing of the entries, so a row's energy is W * step whichever file is read."""
+        times = [e.time for e in self.entries]
+        return min((b - a for a, b in pairwise(times)), default=STEP)
 
     def get_hour(self, t: datetime) -> float:
-        """Total solar W for the hourly slot containing t."""
-        for entry in self.entries:
-            if (entry.time.year == t.year and entry.time.month == t.month
-                    and entry.time.day == t.day and entry.time.hour == t.hour):
-                return entry.total_w
-        return 0.0
+        """Total solar W for the hourly slot containing t: the mean of its quarters."""
+        start = t.replace(minute=0, second=0, microsecond=0)
+        watts = [e.total_w for e in self.entries if start <= e.time < start + timedelta(hours=1)]
+        return sum(watts) / len(watts) if watts else 0.0
 
     def get_power(self, t: datetime) -> float:
-        """Total solar W at t, linearly interpolated between hourly entries."""
+        """Total solar W at t, linearly interpolated between entries."""
         if not self.entries:
             return 0.0
         before = None
@@ -86,7 +95,7 @@ def _parse_csv(text: str) -> dict:
 def _merge(mppt150: dict, mppt100: dict, mppt_AC: dict) -> list:
     times = sorted(set(mppt150) | set(mppt100) | set(mppt_AC))
     return [
-        HourlyEntry(
+        ForecastEntry(
             time=t,
             mppt150_w=mppt150.get(t, 0.0),
             mppt100_w=mppt100.get(t, 0.0),
@@ -97,7 +106,7 @@ def _merge(mppt150: dict, mppt100: dict, mppt_AC: dict) -> list:
 
 
 class SolarForecastProvider:
-    """Hourly-cached solar forecast, with its own clock on the failures too.
+    """Cached solar forecast, with its own clock on the failures too.
 
     A successful fetch is held for `cache_minutes`. A *failed* one used to hold
     nothing, so the next cycle tried all three files again — three `requests.get` at

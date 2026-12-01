@@ -136,9 +136,11 @@ class BatteryConfig(_FromDict):
 class ForecastConfig(_FromDict):
     computepi_base_url: str = "http://192.168.1.93:5100"
     endpoint_id: str = "homesolar"
-    mppt150_file: str = "forecast_solar_yield_5312439980_mppt150.csv"
-    mppt100_file: str = "forecast_solar_yield_5312439980_mppt100.csv"
-    mppt_AC_file: str = "forecast_solar_yield_5312439980_balcony.csv"
+    # 15-min rows; the hourly files (without `15min_`) also work, forecast.step adapts.
+    # A deployed control_config.yaml keeps the names it was written with: change them there.
+    mppt150_file: str = "forecast_solar_yield_15min_5312439980_mppt150.csv"
+    mppt100_file: str = "forecast_solar_yield_15min_5312439980_mppt100.csv"
+    mppt_AC_file: str = "forecast_solar_yield_15min_5312439980_balcony.csv"
     cache_minutes: int = 60
     # How soon a *failed* fetch is retried. Shorter than cache_minutes so a
     # forecast that comes back is picked up promptly, long enough that three

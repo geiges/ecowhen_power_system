@@ -21,7 +21,7 @@ from ecowhen_power_system.control.agents.forecast_ac_solar import AC_SolarSchedu
 from ecowhen_power_system.control.agents.soc_wallbox_charge import SocWallboxChargeAgent
 from ecowhen_power_system.control.agents.system_safety import SystemSafetyAgent
 from ecowhen_power_system.control.config import TZ, ControlConfig, now
-from ecowhen_power_system.control.forecast import HourlyEntry, SolarForecast
+from ecowhen_power_system.control.forecast import ForecastEntry, SolarForecast
 from ecowhen_power_system.control.coordinator import Coordinator
 from ecowhen_power_system.control.state import (CurrentState, StateUnavailableError,
                                                 read_current_state)
@@ -112,13 +112,16 @@ def projection_factory(state_factory):
 
 @pytest.fixture
 def forecast_factory():
-    """An hourly forecast of balcony watts. The other two strings stay at zero —
-    nothing that reads a forecast here cares what the roof does."""
-    def make(balcony_w, start):
+    """A forecast of balcony watts, one value per hour. As in production it comes as
+    15-min rows (each hour's value four times); step=1h gives the old hourly files.
+    The other two strings stay at zero — nothing that reads a forecast here cares
+    what the roof does."""
+    def make(balcony_w, start, step=timedelta(minutes=15)):
+        per_hour = timedelta(hours=1) // step
         return SolarForecast(fetched_at=start, entries=[
-            HourlyEntry(time=start + timedelta(hours=i),
-                        mppt150_w=0.0, mppt100_w=0.0, mppt_AC_w=w)
-            for i, w in enumerate(balcony_w)
+            ForecastEntry(time=start + i * step, mppt150_w=0.0, mppt100_w=0.0,
+                          mppt_AC_w=balcony_w[i // per_hour])
+            for i in range(len(balcony_w) * per_hour)
         ])
     return make
 
@@ -476,6 +479,61 @@ def test_hours_already_past_are_not_booked(
         state_factory(), projection_factory(forecast=forecast), config)
 
     assert _windows(result) == [(8, 16)]      # not (4, 16)
+
+
+def test_old_hourly_files_give_the_same_windows(
+        config, state_factory, projection_factory, forecast_factory, ac_solar_clock):
+    """A control_config.yaml still naming the hourly files must not shrink every
+    window to 15 min: the step comes from the data."""
+    forecast = forecast_factory([20, 90, 150, 400, 120, 60], start=ac_solar_clock,
+                                step=timedelta(hours=1))
+    result = AC_SolarScheduler().run(state_factory(),
+        projection_factory(forecast=forecast), config)
+
+    assert _windows(result) == [(10, 13)]
+    assert "670Wh" in result.bookings[0].reason        # 150 + 400 + 120 W for an hour each
+
+
+def test_a_window_starts_and_ends_on_the_quarter(
+        config, state_factory, projection_factory, ac_solar_clock):
+    #       08:00 08:15 08:30 08:45 09:00 09:15
+    watts = [20,   150,  400,  400,  120,  60]
+    forecast = SolarForecast(fetched_at=ac_solar_clock, entries=[
+        ForecastEntry(time=ac_solar_clock + timedelta(minutes=15 * i),
+                      mppt150_w=0.0, mppt100_w=0.0, mppt_AC_w=w)
+        for i, w in enumerate(watts)])
+    result = AC_SolarScheduler().run(state_factory(),
+        projection_factory(forecast=forecast), config)
+
+    [booking] = result.bookings
+    assert (booking.start.strftime("%H:%M"), booking.end.strftime("%H:%M")) == ("08:15", "09:15")
+    assert "268Wh" in booking.reason                    # (150 + 400 + 400 + 120) W x 15 min
+
+
+def test_the_quarter_we_are_in_still_counts(
+        config, state_factory, projection_factory, forecast_factory, ac_solar_clock,
+        monkeypatch):
+    monkeypatch.setattr(forecast_ac_solar, "now", lambda: ac_solar_clock + timedelta(minutes=40))
+    forecast = forecast_factory([200, 200], start=ac_solar_clock)
+    result = AC_SolarScheduler().run(state_factory(),
+        projection_factory(forecast=forecast), config)
+
+    assert result.bookings[0].start == ac_solar_clock + timedelta(minutes=30)
+
+
+def test_get_hour_is_the_mean_of_its_quarters(forecast_factory, ac_solar_clock):
+    forecast = SolarForecast(fetched_at=ac_solar_clock, entries=[
+        ForecastEntry(time=ac_solar_clock + timedelta(minutes=15 * i),
+                      mppt150_w=w, mppt100_w=0.0)
+        for i, w in enumerate([0, 100, 200, 300, 1000])])
+
+    assert forecast.step == timedelta(minutes=15)
+    assert forecast.get_hour(ac_solar_clock + timedelta(minutes=50)) == 150   # 08:00-09:00
+    assert forecast.get_hour(ac_solar_clock + timedelta(hours=1)) == 1000
+    assert forecast.get_hour(ac_solar_clock + timedelta(hours=5)) == 0.0
+    hourly = forecast_factory([300, 500], start=ac_solar_clock, step=timedelta(hours=1))
+    assert hourly.step == timedelta(hours=1)
+    assert hourly.get_hour(ac_solar_clock + timedelta(minutes=59)) == 300
 
 
 # ---------------------------------------------------------------------------

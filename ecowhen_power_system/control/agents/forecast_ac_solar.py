@@ -32,20 +32,20 @@ from .base import AgentResult, BaseAgent
 HOUR = timedelta(hours=1)
 
 
-def _windows_for_day(hours: list, max_windows: int) -> list:
-    """Group hourly timestamps into at most *max_windows* (start, end) intervals.
+def _windows_for_day(steps: list, max_windows: int, step: timedelta) -> list:
+    """Group forecast timestamps into at most *max_windows* (start, end) intervals.
 
-    `hours` is sorted and each entry stands for the hour beginning at it, so `end` is
-    exclusive — the plug goes off at exactly that time. Adjacent hours form one run;
+    `steps` is sorted and each entry stands for the `step` beginning at it, so `end` is
+    exclusive — the plug goes off at exactly that time. Adjacent steps form one run;
     while there are too many runs the pair separated by the smallest gap is merged,
     which is the cheapest possible concession in yield-hours per switch saved.
     """
     windows = []
-    for t in hours:
+    for t in steps:
         if windows and windows[-1][1] == t:
-            windows[-1][1] = t + HOUR
+            windows[-1][1] = t + step
         else:
-            windows.append([t, t + HOUR])
+            windows.append([t, t + step])
 
     while len(windows) > max_windows:
         gaps = [windows[i + 1][0] - windows[i][1] for i in range(len(windows) - 1)]
@@ -58,7 +58,7 @@ def _windows_for_day(hours: list, max_windows: int) -> list:
 
 class AC_SolarScheduler(BaseAgent):
     name = "forecast_ac_solar"
-    interval_seconds = 300      # the forecast moves hourly; this is cheap either way
+    interval_seconds = 300      # the forecast moves every 15 min; this is cheap either way
 
     def run(self, state, projection, config) -> AgentResult:
         forecast = projection.forecast
@@ -70,22 +70,22 @@ class AC_SolarScheduler(BaseAgent):
 
         cfg = config.agents.forecast_ac_solar
         t_now = now()
-        # The hour we are *in* still counts: a window that began at 12:00 is still
-        # worth booking at 12:30, and `Booking.covers` says so.
-        this_hour = t_now.replace(minute=0, second=0, microsecond=0)
+        # The step we are *in* still counts: a window that began at 12:00 is still
+        # worth booking at 12:10, and `Booking.covers` says so.
+        step = forecast.step
+        this_step = max((e.time for e in forecast.entries if e.time <= t_now), default=t_now)
 
         yield_w = {e.time: e.mppt_AC_w for e in forecast.entries}
         by_day = defaultdict(list)
         for entry in forecast.entries:
-            if entry.time >= this_hour and entry.mppt_AC_w >= cfg.min_yield_w:
+            if entry.time >= this_step and entry.mppt_AC_w >= cfg.min_yield_w:
                 by_day[entry.time.date()].append(entry.time)
 
         bookings = []
         for day in sorted(by_day):
-            hours = sorted(by_day[day])
-            for start, end in _windows_for_day(hours, max(1, cfg.max_windows_per_day)):
-                # Hourly entries, so watts and watt-hours are the same number.
-                wh = sum(w for t, w in yield_w.items() if start <= t < end)
+            steps = sorted(by_day[day])
+            for start, end in _windows_for_day(steps, max(1, cfg.max_windows_per_day), step):
+                wh = sum(w for t, w in yield_w.items() if start <= t < end) * (step / HOUR)
                 bookings.append(Booking(
                     mode="ac_solar", start=start, end=end,
                     reason=f"balcony forecast {wh:.0f}Wh "
@@ -94,7 +94,7 @@ class AC_SolarScheduler(BaseAgent):
 
         in_window = any(b.covers(t_now) for b in bookings)
         total_wh = sum(w for t, w in yield_w.items()
-                       if any(b.start <= t < b.end for b in bookings))
+                       if any(b.start <= t < b.end for b in bookings)) * (step / HOUR)
 
          #realtime assessment of actual AC solar input
          
