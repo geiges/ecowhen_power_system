@@ -86,10 +86,18 @@ across firmware updates.
 `GET /health` is the first stop, then `GET /control/modes` and
 `data/control_log.jsonl` for what the brain thinks it is doing.
 
-Alerts are pushed to the masterbot, so the box must reach it (`http://192.168.1.93:5000`):
+Alerts are pushed to the masterbot, so the box must reach it (`http://192.168.1.93:5000`).
+Each send carries the header `X-Masterbot-Secret` with `MASTERBOT_SECRET` from the box's
+`.env` (next to `ECOPS_API_KEY`; Control calls `load_dotenv()`, read at each send). It must
+equal the masterbot's `MASTERBOT_SECRET`, otherwise it answers 401 and the alert waits in the
+outbox, retried every `retry_seconds`. Not in `control_config.yaml`: `DATA_DIR` is served to
+dashboards. Rollout order, so no alert is lost: ① the same secret in both `.env` files,
+② deploy this sender (an old masterbot ignores the header), ③ deploy the masterbot.
 
 ```sh
+set -a; . ./.env; set +a
 curl -s -X POST http://192.168.1.93:5000/message -H 'Content-Type: application/json' \
+  -H "X-Masterbot-Secret: $MASTERBOT_SECRET" \
   -d '{"message": "ecops reachability test", "to": "andreas", "id": "test-1"}'
 ```
 

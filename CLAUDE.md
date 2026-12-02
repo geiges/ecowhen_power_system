@@ -412,7 +412,8 @@ having seen it.
 
 **Notification** is a push from Control to the masterbot's `POST /message`
 (`alerts.notify`: `masterbot_url`, `to`, `timeout_seconds`, `retry_seconds`), body
-`{"message", "to", "id": "<ticket>:<raised|cleared>"}`. Delivery is at-least-once: an
+`{"message", "to", "id": "<ticket>:<raised|cleared>"}`, header `X-Masterbot-Secret` from
+`MASTERBOT_SECRET` in `.env` (never the yaml: `DATA_DIR` is served; a 401 is a failed send). Delivery is at-least-once: an
 in-memory outbox rebuilt at startup from the headers minus `notified.json`, at most five sends
 per cycle, a failure backs off `retry_seconds` and stops the flush, and the masterbot drops a
 repeated `id`. A message that cannot be *rendered* is not a failed send — retrying cannot

@@ -33,6 +33,7 @@ which the masterbot drops. Nothing here writes `control_log.jsonl` — that woul
 agent results out of the window `GET /control/agents` scans.
 """
 import json
+import os
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -329,6 +330,10 @@ class AlertEngine:
                 r = self._post(f"{notify_cfg.masterbot_url.rstrip('/')}/message",
                                json={"message": text,
                                      "to": notify_cfg.to, "id": key},
+                               # From .env, read per send. Never in control_config.yaml:
+                               # DATA_DIR is served to dashboards by GET /files/data/*.yaml.
+                               headers={"X-Masterbot-Secret":
+                                        os.environ.get("MASTERBOT_SECRET", "")},
                                timeout=notify_cfg.timeout_seconds)
                 ok = 200 <= r.status_code < 300
                 why = f"HTTP {r.status_code}"

@@ -38,13 +38,15 @@ def alerts_cfg(enabled=True, notify=None, **rule):
 
 class Post:
     def __init__(self):
-        self.calls, self.fail = [], False
+        self.calls, self.headers, self.fail, self.status = [], [], False, 200
 
-    def __call__(self, url, json, timeout):
+    def __call__(self, url, json, headers, timeout):
         if self.fail:
             raise ConnectionError("masterbot down")
-        self.calls.append(json)
-        return SimpleNamespace(status_code=200)
+        self.headers.append(headers)
+        if 200 <= self.status < 300:
+            self.calls.append(json)
+        return SimpleNamespace(status_code=self.status)
 
 
 @pytest.fixture
@@ -274,6 +276,35 @@ def test_a_failure_stays_pending_and_backs_off(engine, post):
     feed(engine, cfg, [(0, OVER), (5, OVER)])
     engine.flush(at(5), cfg.notify)
     post.fail = False
+    engine.flush(at(64), cfg.notify)
+    assert post.calls == []
+    engine.flush(at(65), cfg.notify)
+    assert [c["id"] for c in post.calls] == ["A261128-1:raised"]
+
+
+def test_the_secret_header_is_sent_from_the_env(engine, post, monkeypatch):
+    monkeypatch.setenv("MASTERBOT_SECRET", "s3cret")
+    cfg = alerts_cfg()
+    feed(engine, cfg, [(0, OVER), (5, OVER)])
+    engine.flush(at(5), cfg.notify)
+    assert post.headers == [{"X-Masterbot-Secret": "s3cret"}]
+
+
+def test_an_unset_secret_sends_an_empty_header(engine, post, monkeypatch):
+    monkeypatch.delenv("MASTERBOT_SECRET", raising=False)
+    cfg = alerts_cfg()
+    feed(engine, cfg, [(0, OVER), (5, OVER)])
+    engine.flush(at(5), cfg.notify)
+    assert post.headers == [{"X-Masterbot-Secret": ""}]
+
+
+def test_a_401_stays_pending_and_backs_off(engine, post):
+    cfg = alerts_cfg()
+    post.status = 401
+    feed(engine, cfg, [(0, OVER), (5, OVER)])
+    engine.flush(at(5), cfg.notify)
+    assert engine._outbox == ["A261128-1:raised"] and engine._last_failure == at(5)
+    post.status = 200
     engine.flush(at(64), cfg.notify)
     assert post.calls == []
     engine.flush(at(65), cfg.notify)
